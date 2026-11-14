@@ -55,7 +55,7 @@ export const SEO: React.FC<SEOProps> = ({
   // Ensure og:image and twitter:image are absolute URLs on SITE_URL
   const toAbsoluteUrl = (imgUrl?: string): string => {
     if (!imgUrl) {
-      return `${SITE_URL}/assets/images/chicken_mandi_hero_1789894879370.webp`;
+      return `${SITE_URL}/assets/images/vaibhav-grand-thumbnail-1200x630.png`;
     }
     if (imgUrl.startsWith('http://') || imgUrl.startsWith('https://')) {
       return imgUrl

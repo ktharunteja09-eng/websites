@@ -16,7 +16,7 @@ export function getRestaurantSchema() {
     description:
       'Premier family restaurant in Renigunta, Tirupati specializing in authentic Arabian Chicken & Mutton Mandi platters, firewood Hyderabadi Dum Biryani family buckets, live charcoal tandoori grills, and Mughlai curries. Featuring 100% AC family seating, certified Halal meats, and easy highway parking.',
     image: [
-      `${SITE_URL}/assets/images/chicken_mandi_hero_1789894879370.webp`,
+      `${SITE_URL}/assets/images/vaibhav-grand-thumbnail-1200x630.png`,
       `${SITE_URL}/assets/vaibhav-grand-webp-images/front.webp`,
       `${SITE_URL}/assets/vaibhav-grand-webp-images/ambiance1.webp`,
       `${SITE_URL}/assets/vaibhav-grand-webp-images/food1.webp`
