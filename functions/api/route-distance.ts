@@ -189,7 +189,7 @@ export async function onRequestGet(context: EventContext): Promise<Response> {
 
   try {
     // CRITICAL ORS QUIRK: Coordinates must be [longitude, latitude]
-    const orsUrl = `https://api.openrouteservice.org/v2/directions/driving-car?api_key=${encodeURIComponent(
+    const orsUrl = `https://api.heigit.org/openrouteservice/v2/directions/driving-car?api_key=${encodeURIComponent(
       apiKey
     )}&start=${RESTAURANT_COORDS.lng},${RESTAURANT_COORDS.lat}&end=${userLng},${userLat}&preference=shortest`;
 

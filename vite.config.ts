@@ -98,7 +98,7 @@ function routeDistancePlugin(env: Record<string, string>): Plugin {
           const timeoutId = setTimeout(() => controller.abort(), 6000);
 
           try {
-            const orsUrl = `https://api.openrouteservice.org/v2/directions/driving-car?api_key=${encodeURIComponent(
+            const orsUrl = `https://api.heigit.org/openrouteservice/v2/directions/driving-car?api_key=${encodeURIComponent(
               apiKey
             )}&start=${storeLng},${storeLat}&end=${userLng},${userLat}&preference=shortest`;
             const orsRes = await fetch(orsUrl, {
