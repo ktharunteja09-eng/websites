@@ -77,7 +77,7 @@ export function getRestaurantSchema() {
         closes: '23:00'
       }
     ],
-    menu: `${SITE_URL}/menu`,
+    menu: `${SITE_URL}/menu/`,
     acceptsReservations: true,
     aggregateRating: {
       '@type': 'AggregateRating',
@@ -107,9 +107,9 @@ export function getMenuSchema() {
     '@context': 'https://schema.org',
     '@type': 'Menu',
     name: 'Vaibhav Grand Culinary Menu',
-    url: `${SITE_URL}/menu`,
+    url: `${SITE_URL}/menu/`,
     inLanguage: 'en',
-    mainEntityOfPage: `${SITE_URL}/menu`,
+    mainEntityOfPage: `${SITE_URL}/menu/`,
     hasMenuSection: categories.map((cat) => {
       const items = MENU_ITEMS.filter((item) => item.category === cat.id);
       return {

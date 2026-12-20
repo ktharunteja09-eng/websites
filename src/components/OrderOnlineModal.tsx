@@ -285,9 +285,9 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
     } catch {}
     onClose();
     if (onNavigate) {
-      onNavigate('/menu');
+      onNavigate('/menu/');
     } else if (typeof window !== 'undefined') {
-      window.location.href = '/menu';
+      window.location.href = '/menu/';
     }
   };
 

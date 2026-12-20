@@ -160,7 +160,9 @@ export default function App() {
   const location = useLocation();
   const navigate = useNavigate();
 
-  const isMenuPage = location.pathname === '/menu' || location.pathname.startsWith('/menu/');
+  const normalizedPathname =
+    location.pathname === '/' ? '/' : location.pathname.replace(/\/+$/, '') || '/';
+  const isMenuPage = normalizedPathname === '/menu';
 
   // Scroll to top on route transition & clear reload guard on successful render
   useEffect(() => {
@@ -171,22 +173,53 @@ export default function App() {
   }, [location.pathname, location.hash]);
 
   // Derive active page identifier for navbar indicator
-  const cleanPath = location.pathname.replace(/^\//, '').toLowerCase();
+  const cleanPath = location.pathname.replace(/^\/+|\/+$/g, '').toLowerCase();
   const currentPage = !cleanPath ? 'home' : cleanPath;
 
   const handleNavigate = (pathOrPage: string) => {
-    const target =
-      pathOrPage === 'home' || pathOrPage === '/'
-        ? '/'
-        : pathOrPage.startsWith('/')
-        ? pathOrPage
-        : `/${pathOrPage}`;
-    navigate(target);
+    const trimmed = String(pathOrPage || '').trim();
+    if (
+      !trimmed ||
+      trimmed === 'home' ||
+      trimmed === '/'
+    ) {
+      navigate('/');
+      return;
+    }
+
+    if (
+      /^(https?:|tel:|mailto:|#)/i.test(trimmed)
+    ) {
+      if (typeof window !== 'undefined') {
+        window.location.href = trimmed;
+      }
+      return;
+    }
+
+    // Preserve ?query and #hash while normalizing internal public routes to trailing slash
+    const match = trimmed.match(/^([^?#]*)([?#].*)?$/);
+    const rawPath = match ? match[1] : trimmed;
+    const suffix = match && match[2] ? match[2] : '';
+
+    const normalizedBase = rawPath.startsWith('/') ? rawPath : `/${rawPath}`;
+    const strippedBase = normalizedBase.replace(/\/+$/, '') || '/';
+
+    // Do not append trailing slash to static assets or admin route
+    if (
+      strippedBase === '/' ||
+      strippedBase === '/admin' ||
+      /\.(png|jpe?g|webp|svg|ico|xml|json)$/i.test(strippedBase)
+    ) {
+      navigate(`${strippedBase}${suffix}`);
+      return;
+    }
+
+    navigate(`${strippedBase}/${suffix}`);
   };
 
   // Check if accessing Owner Admin via /admin or #admin
   const isHashAdmin = typeof window !== 'undefined' && window.location.hash === '#admin';
-  const isAdminRoute = location.pathname === '/admin' || location.hash === '#admin' || isHashAdmin;
+  const isAdminRoute = normalizedPathname === '/admin' || location.hash === '#admin' || isHashAdmin;
 
   if (isAdminRoute) {
     return (
@@ -213,7 +246,7 @@ export default function App() {
           <header className="sticky top-0 z-50 w-full shadow-xs">
             {/* Time-Limited Flash Offer Banner with live countdown (Hidden in menu section) */}
             {!isMenuPage && (
-              <FlashOfferBanner onExploreOffers={() => handleNavigate('/menu')} />
+              <FlashOfferBanner onExploreOffers={() => handleNavigate('/menu/')} />
             )}
 
             {/* 1. Header Navigation with Red Onion NYC style Pages */}
@@ -238,7 +271,7 @@ export default function App() {
             onNavigate={handleNavigate}
             onOpenPrivacy={() => setPrivacyOpen(true)}
             onOpenTerms={() => setTermsOpen(true)}
-            onOpen404={() => handleNavigate('/404')}
+            onOpen404={() => handleNavigate('/404/')}
           />
 
           {/* Mobile Sticky Action Bar */}

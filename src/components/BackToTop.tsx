@@ -13,7 +13,7 @@ export const BackToTop: React.FC<BackToTopProps> = ({ hasCartItems: propHasCart 
   const { scrollTo, lenis } = useLenis();
   const location = useLocation();
 
-  const isMenuPage = location.pathname === '/menu' || location.pathname.startsWith('/menu');
+  const isMenuPage = (location.pathname.replace(/\/+$/, '') || '/') === '/menu';
   const hasCart = propHasCart !== undefined ? propHasCart : internalHasCart;
 
   useEffect(() => {

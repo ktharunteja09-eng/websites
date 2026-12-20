@@ -33,23 +33,31 @@ export const SEO: React.FC<SEOProps> = ({
   const routesMeta = (siteMetadata as unknown as {
     routes?: Record<string, { title?: string; description?: string; canonical?: string; ogType?: string; keywords?: string[] }>;
   }).routes || {};
-  const routeConfig = routesMeta[path] || {};
+  const normalizedLookupPath =
+    path === '/' ? '/' : `/${path.replace(/^\/+|\/+$/g, '')}`;
+  const routeConfig = routesMeta[normalizedLookupPath] || routesMeta[path] || {};
 
   const finalTitle = title || routeConfig.title || siteMetadata.name;
   const finalDescription = description || routeConfig.description || siteMetadata.description;
 
   // Canonical rule:
-  // Root '/' gets a trailing slash ('https://vaibhavgrand.in/')
-  // All subpages get NO trailing slash ('https://vaibhavgrand.in/menu')
-  // This consistently matches sitemap.xml and Cloudflare static directory outputs
+  // Cloudflare Pages serves nested vite-react-ssg directory outputs (<route>/index.html) with 200 OK at trailing-slash URLs.
+  // Root '/' -> 'https://vaibhavgrand.in/' and all public subpages -> 'https://vaibhavgrand.in/<route>/'
+  const ensureTrailingSlashUrl = (url: string): string => {
+    const cleaned = url.replace(/\/+$/, '');
+    return `${cleaned}/`;
+  };
+
   let canonicalUrl = routeConfig.canonical;
   if (canonicalUrl) {
-    canonicalUrl = canonicalUrl
-      .replace(/^https?:\/\/vaibhavgrand\.(com|in)/, SITE_URL)
-      .replace(/^https?:\/\/vaibhav-grand\.vercel\.app/, SITE_URL);
+    canonicalUrl = ensureTrailingSlashUrl(
+      canonicalUrl
+        .replace(/^https?:\/\/vaibhavgrand\.(com|in)/, SITE_URL)
+        .replace(/^https?:\/\/vaibhav-grand\.vercel\.app/, SITE_URL)
+    );
   } else {
     const cleanPath = path.replace(/^\/+/, '').replace(/\/+$/, '');
-    canonicalUrl = cleanPath ? `${SITE_URL}/${cleanPath}` : `${SITE_URL}/`;
+    canonicalUrl = cleanPath ? `${SITE_URL}/${cleanPath}/` : `${SITE_URL}/`;
   }
 
   // Ensure og:image and twitter:image are absolute URLs on SITE_URL

@@ -60,7 +60,7 @@ export const routes: RouteRecord[] = [
       },
       {
         path: 'privacy-policy',
-        element: <Navigate to="/privacy" replace />,
+        element: <Navigate to="/privacy/" replace />,
       },
       {
         path: 'terms',
@@ -68,44 +68,44 @@ export const routes: RouteRecord[] = [
       },
       {
         path: 'terms-and-conditions',
-        element: <Navigate to="/terms" replace />,
+        element: <Navigate to="/terms/" replace />,
       },
       {
         path: 'terms-of-service',
-        element: <Navigate to="/terms" replace />,
+        element: <Navigate to="/terms/" replace />,
       },
       // 301-equivalent client and SSG redirects for aliases
       {
         path: 'dishes',
-        element: <Navigate to="/menu" replace />,
+        element: <Navigate to="/menu/" replace />,
       },
       {
         path: 'our-dishes',
-        element: <Navigate to="/menu" replace />,
+        element: <Navigate to="/menu/" replace />,
       },
       {
         path: 'why-us',
-        element: <Navigate to="/about" replace />,
+        element: <Navigate to="/about/" replace />,
       },
       {
         path: 'specialties',
-        element: <Navigate to="/about" replace />,
+        element: <Navigate to="/about/" replace />,
       },
       {
         path: 'events',
-        element: <Navigate to="/catering" replace />,
+        element: <Navigate to="/catering/" replace />,
       },
       {
         path: 'testimonials',
-        element: <Navigate to="/reviews" replace />,
+        element: <Navigate to="/reviews/" replace />,
       },
       {
         path: 'hours',
-        element: <Navigate to="/contact" replace />,
+        element: <Navigate to="/contact/" replace />,
       },
       {
         path: 'location',
-        element: <Navigate to="/contact" replace />,
+        element: <Navigate to="/contact/" replace />,
       },
       {
         path: 'home',
