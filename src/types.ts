@@ -158,6 +158,24 @@ export interface StoreOffer {
 export type OrderType = 'DELIVERY_5KM' | 'SELF_PICKUP';
 export type PaymentStatus = 'pending' | 'utr_submitted' | 'confirmed' | 'rejected';
 
+export interface OrderLine {
+  sku: string;
+  item_id: string;
+  name: string;
+  quantity: number;
+  unit_price: number;
+  line_total: number;
+}
+
+export interface OrderItemsSnapshot {
+  lines: OrderLine[];
+  subtotal: number;
+  discount: number;
+  packing_fee: number;
+  final_total: number;
+  free_item?: string;
+}
+
 export interface DbOrder {
   id?: number;
   order_code: string;
@@ -168,6 +186,7 @@ export interface DbOrder {
   address_notes: string | null;
   maps_link: string | null;
   items_json: string;
+  items_snapshot?: OrderItemsSnapshot | null;
   subtotal: number;
   discount_amount: number;
   packing_fee?: number;

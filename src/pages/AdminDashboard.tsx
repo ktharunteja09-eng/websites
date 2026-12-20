@@ -1,5 +1,24 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { DbMenuItem, StoreOffer, DbOrder } from '../types';
+import { RESTAURANT_INFO } from '../data/restaurantData';
+import {
+  OrderBucket,
+  PrintJob,
+  getOrderBucket,
+  getOrderKey,
+  getKotStorageKey,
+  getCreatedTimestamp,
+  getIstDateKey,
+  formatIstTime,
+  formatIstDateTime,
+  formatRelativeAge,
+  extractGoogleMapsUrl,
+  cleanAddressNotes,
+  parseOrderItemsForPrint,
+  loadKotPrintCounts,
+  saveKotPrintCounts,
+} from '../utils/receiptPrint';
 import {
   fetchMenuItems,
   updateMenuItem,
@@ -37,7 +56,11 @@ import {
   DollarSign,
   Gift,
   Check,
-  AlertTriangle
+  AlertTriangle,
+  Printer,
+  MapPin,
+  X,
+  Ban
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -142,8 +165,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
   // Tab 3: Orders
   const [orders, setOrders] = useState<DbOrder[]>([]);
   const [ordersLoading, setOrdersLoading] = useState(false);
-  const [orderStatusFilter, setOrderStatusFilter] = useState<'all' | 'Initiated' | 'Confirmed' | 'Completed' | 'Rejected'>('all');
+  const [orderBucketTab, setOrderBucketTab] = useState<OrderBucket | 'all'>('all');
+  const hasInitializedTabRef = useRef(false);
   const [orderSearch, setOrderSearch] = useState('');
+  const [updatingOrderIds, setUpdatingOrderIds] = useState<Set<string>>(() => new Set());
+  const [orderToast, setOrderToast] = useState<{
+    message: string;
+    type: 'success' | 'error';
+    updatedOrder?: DbOrder;
+    targetBucket?: OrderBucket;
+  } | null>(null);
+  const orderToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Client-only time & thermal printing state (SSR-safe)
+  const [hasMounted, setHasMounted] = useState(false);
+  const [nowMs, setNowMs] = useState<number | null>(null);
+  const [paperWidth, setPaperWidth] = useState<'80mm' | '58mm'>('80mm');
+  const [kotPrintCounts, setKotPrintCounts] = useState<Record<string, number>>({});
+  const [printJob, setPrintJob] = useState<PrintJob | null>(null);
+  const [isPrinting, setIsPrinting] = useState(false);
+  const printFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || (typeof process !== 'undefined' && Boolean(process.versions?.node))) return;
+    setHasMounted(true);
+    setNowMs(Date.now());
+    setKotPrintCounts(loadKotPrintCounts());
+
+    try {
+      const savedWidth = localStorage.getItem('vg_paper_width');
+      if (savedWidth === '58mm' || savedWidth === '80mm') {
+        setPaperWidth(savedWidth);
+      }
+    } catch {}
+
+    const tickTimer = setInterval(() => {
+      setNowMs(Date.now());
+    }, 60000);
+
+    const handleAfterPrint = () => {
+      if (printFallbackTimerRef.current) {
+        clearTimeout(printFallbackTimerRef.current);
+        printFallbackTimerRef.current = null;
+      }
+      setIsPrinting(false);
+      setPrintJob(null);
+    };
+
+    window.addEventListener('afterprint', handleAfterPrint);
+
+    return () => {
+      clearInterval(tickTimer);
+      window.removeEventListener('afterprint', handleAfterPrint);
+      if (printFallbackTimerRef.current) {
+        clearTimeout(printFallbackTimerRef.current);
+        printFallbackTimerRef.current = null;
+      }
+      if (orderToastTimerRef.current) {
+        clearTimeout(orderToastTimerRef.current);
+        orderToastTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Audio Alerts and New Order Detection
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
@@ -253,6 +336,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
         setPinInput('');
         knownOrderIdsRef.current.clear();
         isFirstLoadRef.current = true;
+        hasInitializedTabRef.current = false;
         setAuthError('Session expired, enter the PIN again.');
         return;
       }
@@ -286,6 +370,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
       fetched.forEach((o) => knownOrderIdsRef.current.add(o.id || o.order_code));
       isFirstLoadRef.current = false;
       setOrders(fetched);
+
+      if (!hasInitializedTabRef.current) {
+        hasInitializedTabRef.current = true;
+        const verifyCount = fetched.filter((o) => getOrderBucket(o) === 'verify').length;
+        const activeCount = fetched.filter((o) => getOrderBucket(o) === 'active').length;
+        setOrderBucketTab(verifyCount > 0 ? 'verify' : activeCount > 0 ? 'active' : 'all');
+      }
     } catch {
       // Retain current orders
     } finally {
@@ -384,6 +475,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
     sessionStorage.removeItem('vaibhav_admin_pin');
     setCurrentPin('');
     setPinInput('');
+    hasInitializedTabRef.current = false;
   };
 
   // Inline Price & Aggregator Price Editing (Tab 1)
@@ -548,61 +640,346 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
     setOffer({ ...offer, expires_at: newExpires, is_active: true });
   };
 
-  // 1-Tap WhatsApp Accept Order
-  const handleAcceptOrder = async (order: DbOrder) => {
-    if (!order.id) return;
-    const success = await updateOrderStatus(order.id, 'Confirmed', currentPin);
-    if (success) {
-      setOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? { ...o, status: 'Confirmed' } : o))
-      );
-      showToast(`Order #${order.order_code} Accepted. Preparing food.`);
+  const showOrderToast = (toast: {
+    message: string;
+    type: 'success' | 'error';
+    updatedOrder?: DbOrder;
+    targetBucket?: OrderBucket;
+  }) => {
+    if (orderToastTimerRef.current) {
+      clearTimeout(orderToastTimerRef.current);
+      orderToastTimerRef.current = null;
+    }
+    setOrderToast(toast);
+    orderToastTimerRef.current = setTimeout(() => {
+      setOrderToast(null);
+      orderToastTimerRef.current = null;
+    }, 6000);
+  };
 
-      const rawPhone = order.customer_phone.replace(/\D/g, '');
-      const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
-      const acceptMsg = `ORDER ACCEPTED: Hi ${order.customer_name}, we received order #${order.order_code}. Our kitchen is preparing your food. ETA: 30-40 Mins. Amount: Rs ${order.final_total} (${order.payment_method}).`;
-      const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(acceptMsg)}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
+  const setOrderUpdating = (orderKey: string, updating: boolean) => {
+    setUpdatingOrderIds((prev) => {
+      const next = new Set(prev);
+      if (updating) next.add(orderKey);
+      else next.delete(orderKey);
+      return next;
+    });
+  };
+
+  const handlePaperWidthChange = (width: '80mm' | '58mm') => {
+    setPaperWidth(width);
+    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('vg_paper_width', width);
+      } catch {}
     }
   };
 
-  // 1-Tap WhatsApp Reject Order
-  const handleRejectOrder = async (order: DbOrder) => {
+  // Thermal Printing (KOT / ORDER) via dedicated #vg-print-root portal
+  const handlePrintOrder = (order: DbOrder, mode: 'kot' | 'order') => {
+    if (isPrinting || typeof window === 'undefined') return;
+
+    const bucket = getOrderBucket(order);
+    const paymentStatus = String(order.payment_status || 'pending').trim().toLowerCase();
+    const kotKey = getKotStorageKey(order);
+    const existingCount = kotPrintCounts[kotKey] || 0;
+
+    let reprintNumber = 1;
+    let isVoid = false;
+
+    if (mode === 'kot') {
+      if (bucket === 'rejected') {
+        if (existingCount <= 0) return;
+        isVoid = true;
+        reprintNumber = existingCount;
+      } else {
+        if (paymentStatus !== 'confirmed') {
+          const confirmed = window.confirm(
+            'UPI payment is not marked as received yet. Print KOT anyway?'
+          );
+          if (!confirmed) return;
+        }
+        const nextCount = existingCount + 1;
+        reprintNumber = nextCount;
+        const nextCounts = { ...kotPrintCounts, [kotKey]: nextCount };
+        setKotPrintCounts(nextCounts);
+        saveKotPrintCounts(nextCounts);
+      }
+    }
+
+    const frozenOrder: DbOrder = {
+      ...order,
+      items_snapshot: order.items_snapshot
+        ? {
+            ...order.items_snapshot,
+            lines: Array.isArray(order.items_snapshot.lines)
+              ? order.items_snapshot.lines.map((line) => ({ ...line }))
+              : [],
+          }
+        : order.items_snapshot,
+    };
+
+    setPrintJob({
+      order: frozenOrder,
+      mode,
+      reprintNumber,
+      isVoid,
+    });
+    setIsPrinting(true);
+
+    if (printFallbackTimerRef.current) {
+      clearTimeout(printFallbackTimerRef.current);
+    }
+    printFallbackTimerRef.current = setTimeout(() => {
+      setIsPrinting(false);
+      printFallbackTimerRef.current = null;
+    }, 15000);
+
+    try {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          try {
+            window.print();
+          } catch (err) {
+            console.error('window.print() failed:', err);
+            setIsPrinting(false);
+            showOrderToast({
+              message: 'Could not open browser print dialog.',
+              type: 'error',
+            });
+          }
+        });
+      });
+    } catch (err) {
+      console.error('Failed to schedule print frame:', err);
+      setIsPrinting(false);
+    }
+  };
+
+  // 1-Tap WhatsApp Accept Order
+  const handleAcceptOrder = async (order: DbOrder) => {
     if (!order.id) return;
-    const success = await updateOrderStatus(order.id, 'Rejected', currentPin);
-    if (success) {
-      setOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? { ...o, status: 'Rejected' } : o))
+    const orderKey = getOrderKey(order);
+    if (updatingOrderIds.has(orderKey)) return;
+
+    setOrderUpdating(orderKey, true);
+    try {
+      const success = await updateOrderStatus(order.id, 'Confirmed', currentPin);
+      if (success) {
+        const updatedOrder: DbOrder = { ...order, status: 'Confirmed' };
+        setOrders((prev) =>
+          prev.map((o) => (o.id === order.id ? updatedOrder : o))
+        );
+        const targetBucket = getOrderBucket(updatedOrder);
+        const movedOutOfTab =
+          !orderSearch.trim() && orderBucketTab !== 'all' && orderBucketTab !== targetBucket;
+        showOrderToast({
+          message: movedOutOfTab
+            ? `Order #${order.order_code} moved to Active / Kitchen`
+            : `Order #${order.order_code} accepted. Preparing food.`,
+          type: 'success',
+          updatedOrder,
+          targetBucket: movedOutOfTab ? targetBucket : undefined,
+        });
+
+        const rawPhone = order.customer_phone.replace(/\D/g, '');
+        const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
+        const acceptMsg = `ORDER ACCEPTED: Hi ${order.customer_name}, we received order #${order.order_code}. Our kitchen is preparing your food. ETA: 30-40 Mins. Amount: Rs ${order.final_total} (${order.payment_method}).`;
+        const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(acceptMsg)}`;
+        window.open(url, '_blank', 'noopener,noreferrer');
+      } else {
+        showOrderToast({
+          message: `Failed to accept order #${order.order_code}. Please try again.`,
+          type: 'error',
+        });
+      }
+    } catch {
+      showOrderToast({
+        message: `Network error accepting order #${order.order_code}.`,
+        type: 'error',
+      });
+    } finally {
+      setOrderUpdating(orderKey, false);
+    }
+  };
+
+  // 1-Tap WhatsApp Reject Order (used on Active / Kitchen orders; preserves payment_status)
+  const handleRejectOrder = async (order: DbOrder, skipConfirm = false) => {
+    if (!order.id) return;
+    if (!skipConfirm) {
+      const confirmed = window.confirm(
+        `Cancel & reject Order #${order.order_code}? Customer will be notified via WhatsApp.`
       );
-      showToast(`Order #${order.order_code} marked Rejected.`);
+      if (!confirmed) return;
+    }
+
+    const orderKey = getOrderKey(order);
+    if (updatingOrderIds.has(orderKey)) return;
+
+    setOrderUpdating(orderKey, true);
+    try {
+      const success = await updateOrderStatus(order.id, 'Rejected', currentPin);
+      if (success) {
+        const updatedOrder: DbOrder = { ...order, status: 'Rejected' };
+        setOrders((prev) =>
+          prev.map((o) => (o.id === order.id ? updatedOrder : o))
+        );
+        const movedOutOfTab =
+          !orderSearch.trim() && orderBucketTab !== 'all' && orderBucketTab !== 'rejected';
+        showOrderToast({
+          message: movedOutOfTab
+            ? `Order #${order.order_code} moved to Rejected`
+            : `Order #${order.order_code} marked Rejected.`,
+          type: 'success',
+          targetBucket: movedOutOfTab ? 'rejected' : undefined,
+        });
+
+        const rawPhone = order.customer_phone.replace(/\D/g, '');
+        const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
+        const rejectMsg = `ORDER UPDATE: Hi ${order.customer_name}, we apologize but we cannot accept order #${order.order_code} at this moment (Kitchen busy/Out of stock). Please check our availability on Swiggy/Zomato.`;
+        const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(rejectMsg)}`;
+        window.open(url, '_blank', 'noopener,noreferrer');
+      } else {
+        showOrderToast({
+          message: `Failed to reject order #${order.order_code}. Please try again.`,
+          type: 'error',
+        });
+      }
+    } catch {
+      showOrderToast({
+        message: `Network error rejecting order #${order.order_code}.`,
+        type: 'error',
+      });
+    } finally {
+      setOrderUpdating(orderKey, false);
+    }
+  };
+
+  // Reject directly from Needs Verification (calls both payment rejection & order rejection handlers)
+  const handleRejectFromVerify = async (order: DbOrder) => {
+    if (!order.id) return;
+    const confirmed = window.confirm(
+      `Reject payment & cancel Order #${order.order_code}? Customer will be notified via WhatsApp.`
+    );
+    if (!confirmed) return;
+
+    const orderKey = getOrderKey(order);
+    if (updatingOrderIds.has(orderKey)) return;
+
+    setOrderUpdating(orderKey, true);
+    try {
+      const payResult = await adminUpdatePaymentStatus(currentPin, order.id, 'rejected');
+      if (!payResult.success) {
+        showOrderToast({
+          message: payResult.error || `Failed to reject payment for #${order.order_code}.`,
+          type: 'error',
+        });
+        return;
+      }
+
+      const statusSuccess = await updateOrderStatus(order.id, 'Rejected', currentPin);
+      if (!statusSuccess) {
+        const partialOrder: DbOrder = { ...order, payment_status: 'rejected' };
+        setOrders((prev) =>
+          prev.map((o) => (o.id === order.id ? partialOrder : o))
+        );
+        showOrderToast({
+          message: `Payment rejected for #${order.order_code}, but order status update failed.`,
+          type: 'error',
+        });
+        return;
+      }
+
+      const updatedOrder: DbOrder = {
+        ...order,
+        payment_status: 'rejected',
+        status: 'Rejected',
+      };
+      setOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? updatedOrder : o))
+      );
+
+      const movedOutOfTab =
+        !orderSearch.trim() && orderBucketTab !== 'all' && orderBucketTab !== 'rejected';
+      showOrderToast({
+        message: movedOutOfTab
+          ? `Order #${order.order_code} moved to Rejected`
+          : `Order #${order.order_code} rejected.`,
+        type: 'success',
+        targetBucket: movedOutOfTab ? 'rejected' : undefined,
+      });
 
       const rawPhone = order.customer_phone.replace(/\D/g, '');
       const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
       const rejectMsg = `ORDER UPDATE: Hi ${order.customer_name}, we apologize but we cannot accept order #${order.order_code} at this moment (Kitchen busy/Out of stock). Please check our availability on Swiggy/Zomato.`;
       const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(rejectMsg)}`;
       window.open(url, '_blank', 'noopener,noreferrer');
+    } catch {
+      showOrderToast({
+        message: `Network error rejecting order #${order.order_code}.`,
+        type: 'error',
+      });
+    } finally {
+      setOrderUpdating(orderKey, false);
     }
+  };
+
+  // Re-open previously rejected paid order back into Active / Kitchen
+  const handleReopenOrder = async (order: DbOrder) => {
+    if (!order.id) return;
+    const confirmed = window.confirm(
+      `Re-open paid Order #${order.order_code} back to Active / Kitchen?`
+    );
+    if (!confirmed) return;
+    await handleAcceptOrder(order);
   };
 
   // Complete Order & WhatsApp Customer
   const handleCompleteOrder = async (order: DbOrder) => {
     if (!order.id) return;
-    const success = await updateOrderStatus(order.id, 'Completed', currentPin);
-    if (success) {
-      setOrders((prev) =>
-        prev.map((o) => (o.id === order.id ? { ...o, status: 'Completed' } : o))
-      );
-      showToast(`Order #${order.order_code} marked Completed.`);
+    const orderKey = getOrderKey(order);
+    if (updatingOrderIds.has(orderKey)) return;
 
-      const rawPhone = order.customer_phone.replace(/\D/g, '');
-      const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
-      const msg = `Hello ${order.customer_name}! Your order #${order.order_code} from Vaibhav Grand is ready and dispatched. Total Bill: Rs ${order.final_total}. Thank you for choosing Vaibhav Grand!`;
-      const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(msg)}`;
-      window.open(url, '_blank', 'noopener,noreferrer');
+    setOrderUpdating(orderKey, true);
+    try {
+      const success = await updateOrderStatus(order.id, 'Completed', currentPin);
+      if (success) {
+        const updatedOrder: DbOrder = { ...order, status: 'Completed' };
+        setOrders((prev) =>
+          prev.map((o) => (o.id === order.id ? updatedOrder : o))
+        );
+        const movedOutOfTab =
+          !orderSearch.trim() && orderBucketTab !== 'all' && orderBucketTab !== 'completed';
+        showOrderToast({
+          message: movedOutOfTab
+            ? `Order #${order.order_code} moved to Completed`
+            : `Order #${order.order_code} marked Fulfilled.`,
+          type: 'success',
+          targetBucket: movedOutOfTab ? 'completed' : undefined,
+        });
+
+        const rawPhone = order.customer_phone.replace(/\D/g, '');
+        const targetPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
+        const msg = `Hello ${order.customer_name}! Your order #${order.order_code} from Vaibhav Grand is ready and dispatched. Total Bill: Rs ${order.final_total}. Thank you for choosing Vaibhav Grand!`;
+        const url = `https://wa.me/${targetPhone}?text=${encodeURIComponent(msg)}`;
+        window.open(url, '_blank', 'noopener,noreferrer');
+      } else {
+        showOrderToast({
+          message: `Failed to complete order #${order.order_code}. Please try again.`,
+          type: 'error',
+        });
+      }
+    } catch {
+      showOrderToast({
+        message: `Network error completing order #${order.order_code}.`,
+        type: 'error',
+      });
+    } finally {
+      setOrderUpdating(orderKey, false);
     }
   };
 
-  // Payment Status Management (Confirmed / Rejected) with optimistic update
+  // Payment Status Management (Confirmed / Rejected) with per-order concurrency guard
   const handlePaymentStatusUpdate = async (order: DbOrder, newPaymentStatus: 'confirmed' | 'rejected') => {
     if (!order.id) return;
     if (newPaymentStatus === 'rejected') {
@@ -612,34 +989,61 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
       if (!confirmed) return;
     }
 
-    const previousOrders = [...orders];
-    // Optimistic UI update
-    setOrders((prev) =>
-      prev.map((o) => (o.id === order.id ? { ...o, payment_status: newPaymentStatus } : o))
-    );
+    const orderKey = getOrderKey(order);
+    if (updatingOrderIds.has(orderKey)) return;
 
-    const result = await adminUpdatePaymentStatus(currentPin, order.id, newPaymentStatus);
-    if (!result.success) {
-      setOrders(previousOrders);
-      showToast(result.error || 'Failed to update payment status');
-    } else {
-      showToast(
-        newPaymentStatus === 'confirmed'
-          ? `Payment confirmed for order #${order.order_code}`
-          : `Payment marked rejected for order #${order.order_code}`
+    setOrderUpdating(orderKey, true);
+    try {
+      const result = await adminUpdatePaymentStatus(currentPin, order.id, newPaymentStatus);
+      if (!result.success) {
+        showOrderToast({
+          message: result.error || 'Failed to update payment status',
+          type: 'error',
+        });
+        return;
+      }
+
+      const updatedOrder: DbOrder = { ...order, payment_status: newPaymentStatus };
+      setOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? updatedOrder : o))
       );
+
+      if (newPaymentStatus === 'confirmed') {
+        const targetBucket = getOrderBucket(updatedOrder);
+        const movedOutOfTab =
+          !orderSearch.trim() && orderBucketTab !== 'all' && orderBucketTab !== targetBucket;
+        showOrderToast({
+          message: movedOutOfTab
+            ? `Order #${order.order_code} moved to Active / Kitchen`
+            : `Payment confirmed for #${order.order_code}`,
+          type: 'success',
+          updatedOrder,
+          targetBucket: movedOutOfTab ? targetBucket : undefined,
+        });
+      } else {
+        const movedOutOfTab =
+          !orderSearch.trim() && orderBucketTab !== 'all' && orderBucketTab !== 'rejected';
+        showOrderToast({
+          message: movedOutOfTab
+            ? `Order #${order.order_code} moved to Rejected`
+            : `Payment marked rejected for #${order.order_code}`,
+          type: 'success',
+          targetBucket: movedOutOfTab ? 'rejected' : undefined,
+        });
+      }
+    } catch {
+      showOrderToast({
+        message: `Network error updating payment for #${order.order_code}.`,
+        type: 'error',
+      });
+    } finally {
+      setOrderUpdating(orderKey, false);
     }
   };
 
   const formatUtrTimeAgo = (dateStr?: string | null) => {
-    if (!dateStr) return '';
-    const diffMs = Date.now() - new Date(dateStr).getTime();
-    const diffMins = Math.max(0, Math.floor(diffMs / 60000));
-    if (diffMins < 1) return 'Submitted just now';
-    if (diffMins < 60) return `Submitted ${diffMins}m ago`;
-    const diffHours = Math.floor(diffMins / 60);
-    if (diffHours < 24) return `Submitted ${diffHours}h ago`;
-    return `Submitted ${Math.floor(diffHours / 24)}d ago`;
+    const rel = formatRelativeAge(dateStr, nowMs);
+    return rel ? `Submitted ${rel}` : '';
   };
 
   // Filtered Menu Items for Tab 1
@@ -664,42 +1068,86 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
     });
   }, [menuItems, selectedCategory, menuFilter, menuSearch]);
 
-  // Filtered Orders for Tab 3
+  // Client-only IST date key for midnight-safe metrics (zero render-time new Date())
+  const todayIstKey = useMemo(() => {
+    return nowMs !== null ? getIstDateKey(nowMs) : null;
+  }, [nowMs]);
+
+  // Bucket counts & daily IST KPIs
+  const orderMetrics = useMemo(() => {
+    let verify = 0;
+    let active = 0;
+    let completed = 0;
+    let rejected = 0;
+    let completedToday = 0;
+    let todayRevenue = 0;
+
+    for (const o of orders) {
+      const bucket = getOrderBucket(o);
+      if (bucket === 'verify') verify += 1;
+      else if (bucket === 'active') active += 1;
+      else if (bucket === 'completed') completed += 1;
+      else rejected += 1;
+
+      const isToday =
+        todayIstKey !== null && getIstDateKey(o.created_at ?? '') === todayIstKey;
+      if (isToday) {
+        if (bucket === 'completed') {
+          completedToday += 1;
+        }
+        const paymentStatus = String(o.payment_status || '').trim().toLowerCase();
+        const status = String(o.status || '').trim().toLowerCase();
+        if (paymentStatus === 'confirmed' && status !== 'rejected' && status !== 'cancelled') {
+          todayRevenue += Number(o.final_total) || 0;
+        }
+      }
+    }
+
+    return {
+      verify,
+      active,
+      completed,
+      rejected,
+      all: orders.length,
+      completedToday,
+      todayRevenue,
+    };
+  }, [orders, todayIstKey]);
+
+  const normalizedOrderSearch = orderSearch.trim();
+
+  // Filtered & Deterministically Sorted Orders for Tab 3 (zero-jump created_at DESC)
   const filteredOrders = useMemo(() => {
+    const rawQuery = normalizedOrderSearch.toLowerCase();
+    const codeQuery = rawQuery.replace(/^#/, '');
+    const phoneDigitsQuery = rawQuery.replace(/[\s\-+]/g, '').replace(/^91(?=\d{10}$)/, '');
+
     const list = orders.filter((o) => {
-      if (orderStatusFilter !== 'all' && o.status !== orderStatusFilter) return false;
-      if (!orderSearch) return true;
-      const q = orderSearch.toLowerCase().trim();
-      return (
-        o.order_code.toLowerCase().includes(q) ||
-        o.customer_name.toLowerCase().includes(q) ||
-        o.customer_phone.includes(q) ||
-        (o.utr && o.utr.toLowerCase().includes(q))
-      );
-    });
+      if (rawQuery) {
+        const orderCode = String(o.order_code || '').toLowerCase();
+        const customerName = String(o.customer_name || '').toLowerCase();
+        const cleanPhone = String(o.customer_phone || '').replace(/[\s\-+]/g, '');
+        const utr = String(o.utr || '').toLowerCase();
 
-    // Priority sort: UPI orders with utr_submitted first, then COD orders that are pending, then the rest, newest first within each group
-    return [...list].sort((a, b) => {
-      const getGroup = (order: DbOrder) => {
-        const isCod = order.payment_method?.toUpperCase() === 'COD';
-        const ps = (order.payment_status || 'pending').toLowerCase();
-        if (!isCod && ps === 'utr_submitted') return 1;
-        if (isCod && ps === 'pending') return 2;
-        return 3;
-      };
+        const matchesCode = codeQuery.length > 0 && orderCode.includes(codeQuery);
+        const matchesName = customerName.includes(rawQuery);
+        const matchesPhone = phoneDigitsQuery.length > 0 && cleanPhone.includes(phoneDigitsQuery);
+        const matchesUtr = utr.length > 0 && utr.includes(rawQuery);
 
-      const groupA = getGroup(a);
-      const groupB = getGroup(b);
-
-      if (groupA !== groupB) {
-        return groupA - groupB;
+        return matchesCode || matchesName || matchesPhone || matchesUtr;
       }
 
-      const aTime = a.created_at ? new Date(a.created_at).getTime() : 0;
-      const bTime = b.created_at ? new Date(b.created_at).getTime() : 0;
-      return bTime - aTime;
+      if (orderBucketTab === 'all') return true;
+      return getOrderBucket(o) === orderBucketTab;
     });
-  }, [orders, orderStatusFilter, orderSearch]);
+
+    // Deterministic descending sort by created_at only (never reorder on payment/status mutation)
+    return [...list].sort((a, b) => {
+      const diff = getCreatedTimestamp(b) - getCreatedTimestamp(a);
+      if (diff !== 0) return diff;
+      return String(b.id ?? b.order_code).localeCompare(String(a.id ?? a.order_code));
+    });
+  }, [orders, orderBucketTab, normalizedOrderSearch]);
 
   // Stats
   const totalCount = menuItems.length;
@@ -1551,429 +1999,647 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
         {/* TAB 3: INCOMING ORDERS                                       */}
         {/* ============================================================= */}
         {activeTab === 'orders' && (
-          <div className="space-y-6">
-            <div className="bg-[#F7F3EB] rounded-3xl p-6 border border-[#2E4823]/15 shadow-xs flex flex-col sm:flex-row items-center justify-between gap-4">
+          <div className="space-y-5">
+            {/* Header + Paper Width Selector + Refresh */}
+            <div className="bg-[#F7F3EB] rounded-3xl p-4 sm:p-6 border border-[#2E4823]/15 shadow-xs flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
               <div>
                 <h2 className="font-['Playfair_Display'] text-2xl font-bold text-[#2E4823]">
-                  Incoming Orders &amp; WhatsApp Notifications
+                  Incoming Orders &amp; Kitchen Operations
                 </h2>
                 <p className="text-xs sm:text-sm text-gray-600 mt-1">
-                  Orders submitted through the WhatsApp checkout are logged in Supabase orders table first.
+                  Orders submitted through checkout are logged in Supabase first, synced every 27s.
                 </p>
                 <p className="text-[11px] text-amber-900/80 bg-amber-50 border border-amber-200/60 rounded-lg px-2.5 py-1 mt-2 inline-block">
                   Note: Background browser tabs may be throttled by operating systems. Direct WhatsApp notifications remain your primary real-time order alert.
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={loadOrders}
-                disabled={ordersLoading}
-                className="py-2 px-4 rounded-xl bg-white hover:bg-gray-100 border border-gray-300 text-gray-800 text-xs font-bold flex items-center gap-1.5 shadow-2xs"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${ordersLoading ? 'animate-spin' : ''}`} />
-                <span>Refresh Orders</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2 w-full md:w-auto justify-start md:justify-end">
+                {/* Thermal Paper Width Selector */}
+                <div
+                  className="flex items-center gap-1 bg-white border border-gray-300 rounded-xl p-1 shadow-2xs"
+                  title="Thermal receipt paper width"
+                >
+                  <Printer className="w-3.5 h-3.5 text-gray-500 ml-1.5" />
+                  <button
+                    type="button"
+                    onClick={() => handlePaperWidthChange('80mm')}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                      paperWidth === '80mm'
+                        ? 'bg-[#2E4823] text-white'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    80mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handlePaperWidthChange('58mm')}
+                    className={`px-2 py-1 rounded-lg text-[11px] font-bold transition-colors ${
+                      paperWidth === '58mm'
+                        ? 'bg-[#2E4823] text-white'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    58mm
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={loadOrders}
+                  disabled={ordersLoading}
+                  className="py-2 px-4 rounded-xl bg-white hover:bg-gray-100 border border-gray-300 text-gray-800 text-xs font-bold flex items-center gap-1.5 shadow-2xs disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${ordersLoading ? 'animate-spin' : ''}`} />
+                  <span>Refresh Orders</span>
+                </button>
+              </div>
             </div>
 
-            {/* Filter and Search */}
-            <div className="bg-white p-4 rounded-2xl border border-gray-200 shadow-2xs flex flex-col sm:flex-row items-center justify-between gap-3">
-              <div className="relative w-full sm:w-80">
-                <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={orderSearch}
-                  onChange={(e) => setOrderSearch(e.target.value)}
-                  placeholder="Search by order code, name, phone..."
-                  className="w-full pl-9 pr-3 py-2 text-xs sm:text-sm bg-[#F7F3EB] rounded-xl border border-gray-200 focus:outline-none focus:border-[#2E4823]"
-                />
+            {/* Top Operations Summary Bar (IST-Safe) */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+              <button
+                type="button"
+                onClick={() => setOrderBucketTab('verify')}
+                className={`text-left p-4 rounded-2xl border shadow-2xs transition-colors ${
+                  orderMetrics.verify > 0
+                    ? 'bg-amber-50/80 border-amber-300 hover:border-amber-400'
+                    : 'bg-white border-gray-200 hover:border-gray-300'
+                }`}
+              >
+                <span
+                  className={`text-[11px] uppercase tracking-wider font-bold block ${
+                    orderMetrics.verify > 0 ? 'text-amber-800' : 'text-gray-500'
+                  }`}
+                >
+                  Needs UPI Check
+                </span>
+                <span
+                  className={`font-['Playfair_Display'] text-2xl sm:text-3xl font-bold mt-1 block ${
+                    orderMetrics.verify > 0 ? 'text-amber-700' : 'text-gray-700'
+                  }`}
+                >
+                  {orderMetrics.verify}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOrderBucketTab('active')}
+                className="text-left p-4 rounded-2xl border border-emerald-200 bg-white hover:border-emerald-300 shadow-2xs transition-colors"
+              >
+                <span className="text-[11px] uppercase tracking-wider text-emerald-700 font-bold block">
+                  Active / Kitchen
+                </span>
+                <span className="font-['Playfair_Display'] text-2xl sm:text-3xl font-bold text-emerald-700 mt-1 block">
+                  {orderMetrics.active}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOrderBucketTab('completed')}
+                className="text-left p-4 rounded-2xl border border-gray-200 bg-white hover:border-gray-300 shadow-2xs transition-colors"
+              >
+                <span className="text-[11px] uppercase tracking-wider text-gray-500 font-bold block">
+                  Completed Today
+                </span>
+                <span className="font-['Playfair_Display'] text-2xl sm:text-3xl font-bold text-[#2E4823] mt-1 block">
+                  {todayIstKey !== null ? orderMetrics.completedToday : '—'}
+                </span>
+              </button>
+
+              <div className="p-4 rounded-2xl border border-[#2E4823]/20 bg-white shadow-2xs">
+                <span className="text-[11px] uppercase tracking-wider text-gray-500 font-bold block">
+                  Today&apos;s Verified Revenue
+                </span>
+                <span className="font-['Playfair_Display'] text-2xl sm:text-3xl font-bold text-[#2E4823] mt-1 block">
+                  {todayIstKey !== null ? `Rs ${orderMetrics.todayRevenue}` : '—'}
+                </span>
+                {orders.length >= 200 && (
+                  <span className="text-[10px] text-gray-400 block mt-0.5">
+                    from latest 200 orders
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {/* Non-Overflowing Pipeline Toolbar & Cross-Tab Search */}
+            <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-gray-200 shadow-2xs space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="relative w-full sm:max-w-md">
+                  <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={orderSearch}
+                    onChange={(e) => setOrderSearch(e.target.value)}
+                    placeholder="Search #order code, name, phone, UTR..."
+                    className="w-full pl-9 pr-9 py-2 text-xs sm:text-sm bg-[#F7F3EB] rounded-xl border border-gray-200 focus:outline-none focus:border-[#2E4823]"
+                  />
+                  {normalizedOrderSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setOrderSearch('')}
+                      aria-label="Clear search"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-700 rounded-md"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {normalizedOrderSearch && (
+                  <div className="flex items-center gap-2 text-xs bg-[#F7F3EB] border border-[#2E4823]/20 text-[#2E4823] px-3 py-1.5 rounded-xl font-medium">
+                    <span>
+                      Showing {filteredOrders.length}{' '}
+                      {filteredOrders.length === 1 ? 'match' : 'matches'} across all orders
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setOrderSearch('')}
+                      className="font-bold text-[#D3452B] hover:underline ml-1"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
               </div>
 
-              {/* Status Filter Pills */}
-              <div className="flex flex-wrap items-center gap-1.5 bg-[#F7F3EB] p-1 rounded-xl">
+              {/* Flex-wrap Pipeline Tabs (zero horizontal clipping) */}
+              <div className="flex flex-wrap items-center gap-1.5 bg-[#F7F3EB] p-1.5 rounded-xl">
                 <button
                   type="button"
-                  onClick={() => setOrderStatusFilter('all')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                    orderStatusFilter === 'all'
-                      ? 'bg-[#2E4823] text-white shadow-xs'
-                      : 'text-gray-600 hover:text-[#2E4823]'
+                  onClick={() => setOrderBucketTab('verify')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    orderBucketTab === 'verify'
+                      ? `bg-amber-600 text-white shadow-xs ${normalizedOrderSearch ? 'opacity-60' : ''}`
+                      : 'text-amber-900 hover:bg-amber-100/80'
                   }`}
                 >
-                  All Orders ({orders.length})
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setOrderStatusFilter('Initiated')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${
-                    orderStatusFilter === 'Initiated'
-                      ? 'bg-amber-500 text-white shadow-xs'
-                      : 'text-amber-800 hover:bg-amber-100'
-                  }`}
-                >
-                  <span>Initiated</span>
-                  <span className="font-mono text-[10px] bg-black/15 px-1.5 py-0.2 rounded-full">
-                    {orders.filter((o) => o.status === 'Initiated').length}
+                  <span>Needs Verification</span>
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
+                      orderBucketTab === 'verify'
+                        ? 'bg-black/20 text-white'
+                        : orderMetrics.verify > 0
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-black/10 text-gray-600'
+                    }`}
+                  >
+                    {orderMetrics.verify}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setOrderStatusFilter('Confirmed')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${
-                    orderStatusFilter === 'Confirmed'
-                      ? 'bg-blue-600 text-white shadow-xs'
-                      : 'text-blue-800 hover:bg-blue-100'
+                  onClick={() => setOrderBucketTab('active')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    orderBucketTab === 'active'
+                      ? `bg-emerald-700 text-white shadow-xs ${normalizedOrderSearch ? 'opacity-60' : ''}`
+                      : 'text-emerald-900 hover:bg-emerald-100/80'
                   }`}
                 >
-                  <span>Confirmed</span>
-                  <span className="font-mono text-[10px] bg-black/15 px-1.5 py-0.2 rounded-full">
-                    {orders.filter((o) => o.status === 'Confirmed').length}
+                  <span>Active / Kitchen</span>
+                  <span
+                    className={`font-mono text-[10px] px-1.5 py-0.5 rounded-full ${
+                      orderBucketTab === 'active'
+                        ? 'bg-black/20 text-white'
+                        : orderMetrics.active > 0
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-black/10 text-gray-600'
+                    }`}
+                  >
+                    {orderMetrics.active}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setOrderStatusFilter('Completed')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${
-                    orderStatusFilter === 'Completed'
-                      ? 'bg-emerald-700 text-white shadow-xs'
-                      : 'text-emerald-800 hover:bg-emerald-100'
+                  onClick={() => setOrderBucketTab('completed')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    orderBucketTab === 'completed'
+                      ? `bg-slate-700 text-white shadow-xs ${normalizedOrderSearch ? 'opacity-60' : ''}`
+                      : 'text-slate-700 hover:bg-slate-200/70'
                   }`}
                 >
                   <span>Completed</span>
-                  <span className="font-mono text-[10px] bg-black/15 px-1.5 py-0.2 rounded-full">
-                    {orders.filter((o) => o.status === 'Completed').length}
+                  <span className="font-mono text-[10px] bg-black/10 px-1.5 py-0.5 rounded-full">
+                    {orderMetrics.completed}
                   </span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={() => setOrderStatusFilter('Rejected')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 ${
-                    orderStatusFilter === 'Rejected'
-                      ? 'bg-red-700 text-white shadow-xs'
-                      : 'text-red-800 hover:bg-red-100'
+                  onClick={() => setOrderBucketTab('rejected')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    orderBucketTab === 'rejected'
+                      ? `bg-red-700 text-white shadow-xs ${normalizedOrderSearch ? 'opacity-60' : ''}`
+                      : 'text-red-800 hover:bg-red-100/80'
                   }`}
                 >
                   <span>Rejected</span>
-                  <span className="font-mono text-[10px] bg-black/15 px-1.5 py-0.2 rounded-full">
-                    {orders.filter((o) => o.status === 'Rejected').length}
+                  <span className="font-mono text-[10px] bg-black/10 px-1.5 py-0.5 rounded-full">
+                    {orderMetrics.rejected}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setOrderBucketTab('all')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 ${
+                    orderBucketTab === 'all'
+                      ? `bg-[#2E4823] text-white shadow-xs ${normalizedOrderSearch ? 'opacity-60' : ''}`
+                      : 'text-gray-700 hover:bg-white'
+                  }`}
+                >
+                  <span>All Orders</span>
+                  <span className="font-mono text-[10px] bg-black/10 px-1.5 py-0.5 rounded-full">
+                    {orderMetrics.all}
                   </span>
                 </button>
               </div>
             </div>
 
-            {/* Orders List */}
+            {/* Orders Grid */}
             {filteredOrders.length === 0 ? (
-              <div className="text-center py-16 bg-white rounded-3xl border border-dashed border-gray-300 p-8">
-                <ShoppingBag className="w-12 h-12 text-gray-300 mx-auto mb-3" />
+              <div className="text-center py-16 bg-white rounded-3xl border border-dashed border-gray-300 p-8 space-y-3">
+                <ShoppingBag className="w-12 h-12 text-gray-300 mx-auto" />
                 <p className="font-['Playfair_Display'] text-xl font-bold text-gray-600">
-                  No orders found
+                  {normalizedOrderSearch ? 'No matching orders found' : 'No orders in this queue'}
                 </p>
-                <p className="text-xs text-gray-400 mt-1">
-                  Orders submitted through the website or WhatsApp will appear here automatically every 10 seconds.
+                <p className="text-xs text-gray-400">
+                  {normalizedOrderSearch
+                    ? `No orders matched "${normalizedOrderSearch}". Try another code, name, or phone number.`
+                    : 'Orders submitted through the website or WhatsApp sync automatically every 27 seconds.'}
                 </p>
+                {normalizedOrderSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setOrderSearch('')}
+                    className="mt-2 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#2E4823] text-white text-xs font-bold hover:bg-[#223719] transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Clear Search</span>
+                  </button>
+                )}
               </div>
             ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 w-full max-w-full">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start w-full max-w-full">
                 {filteredOrders.map((order, orderIndex) => {
-                  const isCompleted = order.status === 'Completed';
-                  const isConfirmed = order.status === 'Confirmed';
-                  const isCod = order.payment_method?.toUpperCase() === 'COD';
+                  const bucket = getOrderBucket(order);
+                  const orderKey = getOrderKey(order);
+                  const kotKey = getKotStorageKey(order);
+                  const kotCount = kotPrintCounts[kotKey] || 0;
+                  const isUpdating = updatingOrderIds.has(orderKey);
+
+                  const normStatus = String(order.status || '').trim().toLowerCase();
+                  const normPayment = String(order.payment_status || 'pending').trim().toLowerCase();
+                  const isDelivery = order.order_type === 'DELIVERY_5KM';
+
+                  const mapsUrl = extractGoogleMapsUrl(order.address_notes, order.maps_link);
+                  const cleanedAddress = cleanAddressNotes(order.address_notes);
+                  const parsedItems = parseOrderItemsForPrint(order);
+                  const packingFeeDisplay =
+                    order.packing_fee !== undefined && order.packing_fee !== null
+                      ? order.packing_fee
+                      : order.items_snapshot?.packing_fee ?? 5;
+
+                  const istTime = formatIstTime(order.created_at);
+                  const relAge = formatRelativeAge(order.created_at, nowMs);
+
+                  const accentBorderClass =
+                    bucket === 'verify'
+                      ? 'border-l-4 border-l-amber-500 border-amber-200/80'
+                      : bucket === 'active'
+                      ? 'border-l-4 border-l-emerald-600 border-emerald-200/80'
+                      : bucket === 'completed'
+                      ? 'border-l-4 border-l-slate-400 border-gray-200 bg-slate-50/40'
+                      : 'border-l-4 border-l-red-400 border-red-200/60 bg-slate-50/60 opacity-85';
+
+                  const primaryBadge =
+                    bucket === 'verify'
+                      ? { label: 'NEEDS UPI CHECK', cls: 'bg-amber-100 text-amber-900 border-amber-300' }
+                      : bucket === 'active'
+                      ? {
+                          label: normStatus === 'confirmed' ? 'PAID · PREPARING' : 'PAID · NEW',
+                          cls: 'bg-emerald-100 text-emerald-900 border-emerald-300',
+                        }
+                      : bucket === 'completed'
+                      ? { label: 'COMPLETED', cls: 'bg-slate-200 text-slate-800 border-slate-300' }
+                      : { label: 'REJECTED', cls: 'bg-red-100 text-red-900 border-red-300' };
 
                   return (
                     <div
-                      key={order.order_code + (order.id || '')}
-                      className={`bg-white rounded-3xl p-4 sm:p-5 border shadow-2xs space-y-4 flex flex-col justify-between transition-all duration-300 break-words min-w-0 w-full max-w-full ${
-                        newOrderHighlight && orderIndex === 0
-                          ? 'ring-2 ring-emerald-500 shadow-md'
-                          : ''
-                      } ${
-                        isCompleted
-                          ? 'border-emerald-200'
-                          : isConfirmed
-                          ? 'border-blue-200 bg-blue-50/10'
-                          : order.payment_status === 'utr_submitted'
-                          ? 'border-indigo-300 bg-indigo-50/20'
-                          : 'border-amber-200 bg-amber-50/20'
+                      key={orderKey}
+                      className={`bg-white rounded-2xl sm:rounded-3xl p-4 sm:p-5 border shadow-2xs space-y-3.5 transition-shadow break-words min-w-0 w-full max-w-full ${accentBorderClass} ${
+                        newOrderHighlight && orderIndex === 0 ? 'ring-2 ring-emerald-500 shadow-md' : ''
                       }`}
                     >
-                      <div className="space-y-3">
-                        {/* Order Header */}
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-mono font-bold text-sm bg-[#2E4823]/10 text-[#2E4823] px-2.5 py-1 rounded-lg">
-                              {order.order_code}
-                            </span>
-                            <span
-                              className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-md ${
-                                isCompleted
-                                  ? 'bg-emerald-100 text-emerald-800'
-                                  : isConfirmed
-                                  ? 'bg-blue-100 text-blue-800'
-                                  : 'bg-amber-100 text-amber-800'
-                              }`}
-                            >
-                              {order.status}
-                            </span>
-
-                            {/* Badge for COD or UPI payment status */}
-                            {isCod ? (
-                              <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md border bg-amber-100 text-amber-900 border-amber-300">
-                                CASH ORDER
-                              </span>
-                            ) : (
-                              (() => {
-                                const ps = (order.payment_status || 'pending').toLowerCase();
-                                let colorClass = 'bg-amber-100 text-amber-900 border-amber-300';
-                                let label = 'PENDING';
-                                if (ps === 'utr_submitted') {
-                                  colorClass = 'bg-blue-100 text-blue-900 border-blue-300';
-                                  label = 'UTR SUBMITTED';
-                                } else if (ps === 'confirmed') {
-                                  colorClass = 'bg-emerald-100 text-emerald-900 border-emerald-300';
-                                  label = 'CONFIRMED';
-                                } else if (ps === 'rejected') {
-                                  colorClass = 'bg-red-100 text-red-900 border-red-300';
-                                  label = 'REJECTED';
-                                }
-                                return (
-                                  <span className={`text-[10px] font-bold uppercase px-2 py-0.5 rounded-md border ${colorClass}`}>
-                                    {label}
-                                  </span>
-                                );
-                              })()
-                            )}
-                          </div>
-
-                          <span className="text-[11px] text-gray-400">
-                            {order.created_at
-                              ? new Date(order.created_at).toLocaleTimeString([], {
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })
-                              : ''}
+                      {/* Header Row: Order Code, Single Lifecycle Pill, Timestamp */}
+                      <div className="flex items-start justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono font-bold text-sm sm:text-base bg-[#2E4823]/10 text-[#2E4823] px-2.5 py-1 rounded-lg">
+                            #{order.order_code}
                           </span>
-                        </div>
-
-                        {/* Soundbox Banner for UPI or Cash Collection Banner for COD */}
-                        {isCod ? (
-                          <div className="bg-[#F7F3EB] border border-[#2E4823]/20 rounded-xl p-3 text-xs font-mono font-semibold text-[#1C1C1C] break-words min-w-0">
-                            COLLECT CASH: Rs {order.final_total} upon delivery or pickup
-                          </div>
-                        ) : (
-                          <div className="bg-[#F7F3EB] border border-[#2E4823]/20 rounded-xl p-3 text-xs font-mono font-semibold text-[#1C1C1C] break-words min-w-0">
-                            {order.utr ? (
-                              <div className="space-y-0.5 break-words min-w-0">
-                                <div className="break-words">CHECK SOUNDBOX: Rs {order.final_total} | UPI Ref (entered by customer, not verified): {order.utr}</div>
-                                {order.utr_submitted_at && (
-                                  <div className="text-[11px] text-[#2E4823] font-normal">
-                                    {formatUtrTimeAgo(order.utr_submitted_at)}
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
-                              <div className="text-gray-500 break-words">
-                                CHECK SOUNDBOX: Rs {order.final_total} | UPI Ref: Not submitted yet
-                              </div>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Customer Information */}
-                        <div className="bg-[#F7F3EB] rounded-2xl p-3 text-xs space-y-1 break-words min-w-0">
-                          <div className="flex justify-between font-bold text-[#1C1C1C] gap-2">
-                            <span className="break-words min-w-0">{order.customer_name}</span>
-                            <a
-                              href={`tel:${order.customer_phone}`}
-                              className="text-[#D3452B] hover:underline font-mono shrink-0"
-                            >
-                              +91 {order.customer_phone}
-                            </a>
-                          </div>
-                          <div className="text-gray-500 flex items-center justify-between text-[11px] flex-wrap gap-1">
-                            <span>
-                              Type: <strong>{order.order_type === 'DELIVERY_5KM' ? '5km Delivery' : 'Self-Pickup'}</strong>
-                              {order.distance_km ? ` (${order.distance_km} km)` : ''}
-                            </span>
-                            <span>Payment: <strong>{order.payment_method}</strong></span>
-                          </div>
-                          {order.address_notes && (
-                            <p className="text-gray-600 text-[11px] pt-1 border-t border-gray-200/80 break-words">
-                              Address: {order.address_notes}
-                            </p>
-                          )}
-                          {order.maps_link && (
-                            <a
-                              href={order.maps_link}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-[11px] text-[#2E4823] hover:underline flex items-center gap-1 font-semibold pt-0.5 break-all"
-                            >
-                              <span>View GPS Location on Google Maps</span>
-                              <ExternalLink className="w-3 h-3 shrink-0" />
-                            </a>
-                          )}
-                        </div>
-
-                        {/* Items Breakdown */}
-                        <div className="space-y-1 text-xs break-words min-w-0">
-                          <span className="text-[11px] font-bold uppercase text-gray-500 tracking-wider">
-                            Items Ordered:
+                          <span
+                            className={`text-[10px] font-bold uppercase px-2.5 py-0.5 rounded-md border ${primaryBadge.cls}`}
+                          >
+                            {primaryBadge.label}
                           </span>
-                          <div className="bg-[#FDFBF7] p-2.5 rounded-xl border border-gray-200 text-gray-800 text-xs font-medium leading-relaxed max-h-32 overflow-y-auto">
-                            {order.items_json.startsWith('[') ? (
-                              (() => {
-                                try {
-                                  return JSON.parse(order.items_json).map((item: any, idx: number) => (
-                                    <div key={idx} className="flex justify-between py-0.5 border-b border-gray-100 last:border-b-0">
-                                      <span>{item.qty || item.quantity}x {item.name}</span>
-                                      <span className="font-mono text-gray-600">Rs {item.itemTotal ?? ((item.price || 0) * (item.qty || 1))}</span>
-                                    </div>
-                                  ));
-                                } catch {
-                                  return <div>{order.items_json}</div>;
-                                }
-                              })()
-                            ) : (
-                              order.items_json.split(', ').map((str, idx) => (
-                                <div key={idx} className="py-0.5 flex items-center gap-1">
-                                  <span className="text-gray-400">•</span>
-                                  <span>{str}</span>
-                                </div>
-                              ))
-                            )}
-                          </div>
-                          <div className="flex justify-between items-center text-[11px] text-gray-600 pt-1 border-t border-gray-100 flex-wrap gap-1 font-mono">
-                            <span>Subtotal: Rs {order.subtotal}</span>
-                            {order.discount_amount > 0 && (
-                              <span className="text-emerald-700">Disc: -Rs {order.discount_amount}</span>
-                            )}
-                            <span>Packing: Rs {order.packing_fee !== undefined && order.packing_fee !== null ? order.packing_fee : 5}</span>
-                            <span className="font-bold text-[#2E4823]">Total: Rs {order.final_total}</span>
-                          </div>
+                          {bucket === 'verify' && normStatus === 'confirmed' && (
+                            <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md border bg-orange-100 text-orange-900 border-orange-300">
+                              Accepted — UPI Unverified
+                            </span>
+                          )}
                         </div>
 
-                        {/* Payment Verification Buttons */}
-                        <div className="flex items-center gap-2 pt-2 border-t border-gray-100">
-                          <span className="text-[10px] uppercase font-bold text-gray-500">Payment:</span>
-                          {isCod ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handlePaymentStatusUpdate(order, 'confirmed')}
-                                disabled={order.payment_status === 'confirmed'}
-                                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
-                                  order.payment_status === 'confirmed'
-                                    ? 'bg-emerald-100 text-emerald-800 cursor-default'
-                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-95'
-                                }`}
-                              >
-                                Cash collected
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handlePaymentStatusUpdate(order, 'rejected')}
-                                disabled={order.payment_status === 'rejected'}
-                                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
-                                  order.payment_status === 'rejected'
-                                    ? 'bg-red-100 text-red-800 cursor-default'
-                                    : 'bg-red-600 hover:bg-red-700 text-white shadow-xs active:scale-95'
-                                }`}
-                              >
-                                Reject
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => handlePaymentStatusUpdate(order, 'confirmed')}
-                                disabled={order.payment_status === 'confirmed'}
-                                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
-                                  order.payment_status === 'confirmed'
-                                    ? 'bg-emerald-100 text-emerald-800 cursor-default'
-                                    : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs active:scale-95'
-                                }`}
-                              >
-                                Payment received
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handlePaymentStatusUpdate(order, 'rejected')}
-                                disabled={order.payment_status === 'rejected'}
-                                className={`px-2.5 py-1 rounded-lg text-xs font-bold transition-all ${
-                                  order.payment_status === 'rejected'
-                                    ? 'bg-red-100 text-red-800 cursor-default'
-                                    : 'bg-red-600 hover:bg-red-700 text-white shadow-xs active:scale-95'
-                                }`}
-                              >
-                                Reject
-                              </button>
-                            </>
-                          )}
+                        <div className="flex items-center gap-2 text-[11px] text-gray-500 font-medium">
+                          <span>
+                            {istTime}
+                            {istTime && relAge ? ` · ${relAge}` : relAge}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md bg-[#F7F3EB] border border-gray-200 text-gray-700 font-semibold">
+                            {isDelivery
+                              ? `5km Delivery${order.distance_km ? ` · ${order.distance_km} km` : ''}`
+                              : 'Self-Pickup'}
+                          </span>
                         </div>
                       </div>
 
-                      {/* Footer & Order Acceptance Actions */}
-                      <div className="pt-3 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2 break-words min-w-0">
-                        <div>
-                          <span className="text-[10px] text-gray-400 uppercase tracking-wider block font-semibold">
-                            Final Total
+                      {/* Payment / Soundbox Strip */}
+                      {bucket === 'verify' && (
+                        <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 text-xs font-mono font-semibold text-amber-950 break-words min-w-0">
+                          <div>
+                            VERIFY ON SOUNDBOX: Rs {order.final_total}
+                            {order.utr ? ` | UTR: ${order.utr}` : ' | UTR not submitted yet'}
+                          </div>
+                          {order.utr && order.utr_submitted_at && formatUtrTimeAgo(order.utr_submitted_at) && (
+                            <div className="text-[11px] text-amber-800 font-sans font-normal mt-0.5">
+                              {formatUtrTimeAgo(order.utr_submitted_at)}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {bucket === 'active' && (
+                        <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-xs font-semibold text-emerald-900 flex items-center justify-between flex-wrap gap-2">
+                          <span className="flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                            <span>UPI Verified (Rs {order.final_total})</span>
                           </span>
-                          <span className="font-['Playfair_Display'] text-xl font-bold text-[#D3452B]">
-                            Rs {order.final_total}
-                          </span>
+                          {order.utr && (
+                            <span className="font-mono text-[11px] text-emerald-800">
+                              UTR: {order.utr}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {(bucket === 'completed' || bucket === 'rejected') && order.utr && (
+                        <div className="text-[11px] font-mono text-gray-500 bg-gray-50 border border-gray-200 rounded-lg px-2.5 py-1.5 break-all">
+                          UPI Ref / UTR: {order.utr}
+                        </div>
+                      )}
+
+                      {/* Customer & Address Block */}
+                      <div className="bg-[#F7F3EB] rounded-2xl p-3 text-xs space-y-1.5 break-words min-w-0">
+                        <div className="flex items-center justify-between gap-2 font-bold text-[#1C1C1C]">
+                          <span className="break-words min-w-0">{order.customer_name}</span>
+                          <a
+                            href={`tel:${order.customer_phone}`}
+                            className="text-[#D3452B] hover:underline font-mono shrink-0 flex items-center gap-1"
+                          >
+                            <Phone className="w-3 h-3" />
+                            <span>+91 {order.customer_phone}</span>
+                          </a>
                         </div>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          {order.status !== 'Confirmed' && order.status !== 'Completed' && (
+                        {isDelivery ? (
+                          <div className="text-gray-700 text-[11px] pt-1 border-t border-gray-200/80 space-y-1">
+                            <p className="break-words">
+                              <span className="font-semibold text-gray-600">Address:</span>{' '}
+                              {cleanedAddress ||
+                                (mapsUrl
+                                  ? 'GPS Pin only (see Maps link below)'
+                                  : 'No address provided')}
+                            </p>
+                            {mapsUrl && (
+                              <a
+                                href={mapsUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[#2E4823] hover:underline inline-flex items-center gap-1 font-semibold pt-0.5"
+                              >
+                                <MapPin className="w-3 h-3 shrink-0" />
+                                <span>View GPS Location on Google Maps</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
+                            )}
+                          </div>
+                        ) : (
+                          cleanedAddress &&
+                          cleanedAddress.toLowerCase() !== 'self-pickup at restaurant' && (
+                            <p className="text-gray-700 text-[11px] pt-1 border-t border-gray-200/80 break-words">
+                              <span className="font-semibold text-gray-600">Pickup Notes:</span>{' '}
+                              {cleanedAddress}
+                            </p>
+                          )
+                        )}
+                      </div>
+
+                      {/* Items Breakdown */}
+                      <div className="space-y-1.5 text-xs break-words min-w-0">
+                        <div className="bg-[#FDFBF7] p-2.5 rounded-xl border border-gray-200 text-gray-800 text-xs font-medium leading-relaxed max-h-40 overflow-y-auto space-y-1">
+                          {parsedItems.unavailable ? (
+                            <div className="text-gray-500 italic">
+                              Items unavailable — check order details on screen
+                            </div>
+                          ) : parsedItems.items.length === 0 && !parsedItems.freeItem ? (
+                            <div className="text-gray-500 italic">No items listed</div>
+                          ) : (
+                            <>
+                              {parsedItems.items.map((item, idx) => (
+                                <div
+                                  key={idx}
+                                  className="flex items-start justify-between gap-2 py-0.5 border-b border-gray-100 last:border-b-0"
+                                >
+                                  <span className="break-words min-w-0">
+                                    <strong>{item.quantity} ×</strong> {item.name}
+                                    {item.variant ? ` (${item.variant})` : ''}
+                                  </span>
+                                  {item.lineTotal !== null && (
+                                    <span className="font-mono text-gray-600 shrink-0">
+                                      Rs {item.lineTotal}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
+                              {parsedItems.freeItem && (
+                                <div className="flex items-start justify-between gap-2 py-0.5 text-emerald-700 font-semibold">
+                                  <span>1 × [FREE] {parsedItems.freeItem}</span>
+                                  <span className="font-mono shrink-0">Rs 0</span>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+
+                        <div className="flex justify-between items-center text-[11px] text-gray-600 pt-1 flex-wrap gap-x-3 gap-y-1 font-mono">
+                          <span>Subtotal: Rs {order.subtotal}</span>
+                          {Number(order.discount_amount) > 0 && (
+                            <span className="text-emerald-700">
+                              Disc: -Rs {order.discount_amount}
+                            </span>
+                          )}
+                          <span>Packing: Rs {packingFeeDisplay}</span>
+                          <span className="font-bold text-[#2E4823]">
+                            Total: Rs {order.final_total}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* Footer: Thermal Print Controls + State-Driven Lifecycle Actions */}
+                      <div className="pt-3 border-t border-gray-100 flex flex-wrap items-center justify-between gap-2.5">
+                        {/* Thermal Print Buttons (KOT + ORDER) */}
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {bucket === 'rejected' ? (
+                            kotCount > 0 ? (
+                              <button
+                                type="button"
+                                disabled={isPrinting}
+                                onClick={() => handlePrintOrder(order, 'kot')}
+                                className="py-1.5 px-2.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-800 border border-red-300 text-xs font-bold flex items-center gap-1 transition-colors disabled:opacity-50"
+                                title="Print VOID / Cancel ticket for kitchen"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                <span>VOID KOT</span>
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled
+                                className="py-1.5 px-2.5 rounded-xl bg-gray-100 text-gray-400 border border-gray-200 text-xs font-bold flex items-center gap-1 cursor-not-allowed"
+                                title="No KOT was printed for this order"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                <span>KOT</span>
+                              </button>
+                            )
+                          ) : (
                             <button
                               type="button"
-                              onClick={() => handleAcceptOrder(order)}
-                              className="py-1.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
-                              title="Accept order and notify customer via WhatsApp"
+                              disabled={isPrinting}
+                              onClick={() => handlePrintOrder(order, 'kot')}
+                              className={`py-1.5 px-2.5 rounded-xl text-xs font-bold flex items-center gap-1 border transition-colors disabled:opacity-50 ${
+                                bucket === 'active'
+                                  ? 'bg-[#2E4823]/10 hover:bg-[#2E4823]/20 text-[#2E4823] border-[#2E4823]/30'
+                                  : 'bg-[#F7F3EB] hover:bg-gray-200/70 text-gray-800 border-gray-300'
+                              }`}
+                              title="Print Kitchen Order Ticket (no prices)"
                             >
-                              <span>Accept</span>
+                              <Printer className="w-3.5 h-3.5" />
+                              <span>{kotCount > 0 ? `KOT (${kotCount})` : 'KOT'}</span>
                             </button>
                           )}
 
-                          {order.status !== 'Rejected' && order.status !== 'Completed' && (
-                            <button
-                              type="button"
-                              onClick={() => handleRejectOrder(order)}
-                              className="py-1.5 px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
-                              title="Reject order and notify customer via WhatsApp"
-                            >
-                              <span>Reject</span>
-                            </button>
+                          <button
+                            type="button"
+                            disabled={isPrinting}
+                            onClick={() => handlePrintOrder(order, 'order')}
+                            className="py-1.5 px-2.5 rounded-xl bg-[#F7F3EB] hover:bg-gray-200/70 text-gray-800 border border-gray-300 text-xs font-bold flex items-center gap-1 transition-colors disabled:opacity-50"
+                            title="Print full customer / rider receipt"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>ORDER</span>
+                          </button>
+                        </div>
+
+                        {/* Context-Aware Lifecycle Actions */}
+                        <div className="flex flex-wrap items-center gap-2 ml-auto">
+                          {bucket === 'verify' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleRejectFromVerify(order)}
+                                className="py-1.5 px-3 rounded-xl bg-white hover:bg-red-50 text-red-700 border border-red-300 text-xs font-bold flex items-center gap-1 transition-colors disabled:opacity-50"
+                              >
+                                <XCircle className="w-3.5 h-3.5" />
+                                <span>{isUpdating ? 'Wait...' : 'Reject'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handlePaymentStatusUpdate(order, 'confirmed')}
+                                className="py-1.5 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                <span>{isUpdating ? 'Saving...' : 'Confirm Payment'}</span>
+                              </button>
+                            </>
                           )}
 
-                          {order.status === 'Confirmed' && (
-                            <button
-                              type="button"
-                              onClick={() => handleCompleteOrder(order)}
-                              className="py-1.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-all active:scale-95"
-                            >
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Mark Completed</span>
-                            </button>
+                          {bucket === 'active' && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isUpdating}
+                                onClick={() => handleRejectOrder(order)}
+                                className="py-1.5 px-2.5 rounded-xl text-xs font-semibold text-gray-500 hover:text-red-700 hover:bg-red-50 transition-colors disabled:opacity-50"
+                              >
+                                Cancel / Reject
+                              </button>
+
+                              {normStatus !== 'confirmed' ? (
+                                <button
+                                  type="button"
+                                  disabled={isUpdating}
+                                  onClick={() => handleAcceptOrder(order)}
+                                  className="py-1.5 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                                  title="Accept order and notify customer via WhatsApp"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  <span>{isUpdating ? 'Saving...' : 'Accept'}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  disabled={isUpdating}
+                                  onClick={() => handleCompleteOrder(order)}
+                                  className="py-1.5 px-3.5 rounded-xl bg-[#2E4823] hover:bg-[#223719] text-white text-xs font-bold shadow-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                                >
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>{isUpdating ? 'Saving...' : 'Mark Fulfilled'}</span>
+                                </button>
+                              )}
+                            </>
                           )}
 
-                          {isCompleted && (
+                          {bucket === 'completed' && (
                             <span className="text-xs text-emerald-800 font-bold flex items-center gap-1 bg-emerald-50 px-2.5 py-1 rounded-xl border border-emerald-200">
                               <Check className="w-3.5 h-3.5" />
                               <span>Order Fulfilled</span>
                             </span>
                           )}
 
-                          {order.status === 'Rejected' && (
-                            <span className="text-xs text-red-800 font-bold flex items-center gap-1 bg-red-50 px-2.5 py-1 rounded-xl border border-red-200">
-                              <XCircle className="w-3.5 h-3.5" />
-                              <span>Order Rejected</span>
-                            </span>
+                          {bucket === 'rejected' && (
+                            <>
+                              {normStatus === 'rejected' && normPayment === 'confirmed' && (
+                                <button
+                                  type="button"
+                                  disabled={isUpdating}
+                                  onClick={() => handleReopenOrder(order)}
+                                  className="py-1 px-2 rounded-lg text-[11px] font-semibold text-gray-500 hover:text-[#2E4823] hover:bg-gray-100 transition-colors disabled:opacity-50"
+                                >
+                                  Re-open Order
+                                </button>
+                              )}
+                              <span className="text-xs text-red-800 font-bold flex items-center gap-1 bg-red-50 px-2.5 py-1 rounded-xl border border-red-200">
+                                <Ban className="w-3.5 h-3.5" />
+                                <span>Order Rejected</span>
+                              </span>
+                            </>
                           )}
                         </div>
                       </div>
@@ -1985,6 +2651,381 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
           </div>
         )}
       </main>
+
+      {/* Non-blocking Order Transition & Error Toast (Inside #root) */}
+      {orderToast && (
+        <div
+          role="status"
+          className={`fixed bottom-4 right-4 z-50 max-w-sm rounded-2xl px-4 py-3 shadow-xl border flex flex-col gap-2 text-xs ${
+            orderToast.type === 'error'
+              ? 'bg-red-700 text-white border-red-500'
+              : 'bg-[#1C1C1C] text-white border-white/15'
+          }`}
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2 font-semibold">
+              {orderToast.type === 'error' ? (
+                <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+              )}
+              <span>{orderToast.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOrderToast(null)}
+              aria-label="Dismiss notification"
+              className="text-white/60 hover:text-white shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {(orderToast.updatedOrder || orderToast.targetBucket) && (
+            <div className="flex items-center gap-2 pl-6">
+              {orderToast.updatedOrder && (
+                <button
+                  type="button"
+                  disabled={isPrinting}
+                  onClick={() => handlePrintOrder(orderToast.updatedOrder!, 'kot')}
+                  className="px-2.5 py-1 rounded-lg bg-white text-[#1C1C1C] font-bold hover:bg-gray-100 flex items-center gap-1 disabled:opacity-50"
+                >
+                  <Printer className="w-3 h-3" />
+                  <span>Print KOT</span>
+                </button>
+              )}
+              {orderToast.targetBucket && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOrderBucketTab(orderToast.targetBucket!);
+                    setOrderToast(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-white/15 text-white font-bold hover:bg-white/25"
+                >
+                  {orderToast.targetBucket === 'active'
+                    ? 'View Active'
+                    : orderToast.targetBucket === 'completed'
+                    ? 'View Completed'
+                    : orderToast.targetBucket === 'rejected'
+                    ? 'View Rejected'
+                    : 'View Queue'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Dedicated Sibling Print Root Portal on document.body (SSR-Safe) */}
+      {hasMounted &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            id="vg-print-root"
+            style={{ '--receipt-width': paperWidth } as React.CSSProperties}
+          >
+            {printJob && (() => {
+              const jobOrder = printJob.order;
+              const isKot = printJob.mode === 'kot';
+              const isDelivery = jobOrder.order_type === 'DELIVERY_5KM';
+              const parsed = parseOrderItemsForPrint(jobOrder);
+              const cleanedAddr = cleanAddressNotes(jobOrder.address_notes);
+              const paymentConfirmed =
+                String(jobOrder.payment_status || '').trim().toLowerCase() === 'confirmed';
+              const packingFeeVal =
+                jobOrder.packing_fee !== undefined && jobOrder.packing_fee !== null
+                  ? jobOrder.packing_fee
+                  : jobOrder.items_snapshot?.packing_fee ?? 5;
+
+              if (isKot) {
+                return (
+                  <div>
+                    {printJob.isVoid && (
+                      <div
+                        style={{
+                          border: '1px solid #000',
+                          padding: '3px 4px',
+                          textAlign: 'center',
+                          fontWeight: 700,
+                          fontSize: '13px',
+                          marginBottom: '6px',
+                        }}
+                      >
+                        ** VOID / CANCEL KOT **
+                      </div>
+                    )}
+                    {!printJob.isVoid && printJob.reprintNumber >= 2 && (
+                      <div
+                        style={{
+                          border: '1px solid #000',
+                          padding: '3px 4px',
+                          textAlign: 'center',
+                          fontWeight: 700,
+                          fontSize: '13px',
+                          marginBottom: '6px',
+                        }}
+                      >
+                        ** REPRINT #{printJob.reprintNumber} **
+                      </div>
+                    )}
+
+                    <div style={{ textAlign: 'center', fontWeight: 700 }}>
+                      <div style={{ fontSize: '13px' }}>{RESTAURANT_INFO.name}</div>
+                      <div style={{ fontSize: '12px', marginTop: '2px' }}>
+                        KITCHEN ORDER TICKET
+                      </div>
+                    </div>
+
+                    <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+
+                    <div style={{ textAlign: 'center', fontWeight: 700, fontSize: '18px' }}>
+                      #{jobOrder.order_code}
+                    </div>
+                    <div style={{ textAlign: 'center', fontSize: '11px', marginTop: '2px' }}>
+                      {formatIstTime(jobOrder.created_at) || '-'}
+                    </div>
+                    <div
+                      style={{
+                        textAlign: 'center',
+                        fontWeight: 700,
+                        fontSize: '13px',
+                        marginTop: '4px',
+                      }}
+                    >
+                      {isDelivery ? 'DELIVERY' : 'SELF-PICKUP / TAKEAWAY'}
+                    </div>
+                    <div style={{ marginTop: '4px', fontWeight: 700 }}>
+                      Customer: {jobOrder.customer_name}
+                    </div>
+
+                    <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+
+                    {parsed.unavailable ? (
+                      <div style={{ fontWeight: 700 }}>
+                        Items unavailable — check order details on screen
+                      </div>
+                    ) : parsed.items.length === 0 && !parsed.freeItem ? (
+                      <div>No items listed</div>
+                    ) : (
+                      <div>
+                        {parsed.items.map((item, idx) => (
+                          <div
+                            key={idx}
+                            style={{
+                              fontWeight: 700,
+                              fontSize: '13px',
+                              marginBottom: '4px',
+                            }}
+                          >
+                            {item.quantity} × {item.name}
+                            {item.variant ? ` (${item.variant})` : ''}
+                          </div>
+                        ))}
+                        {parsed.freeItem && (
+                          <div
+                            style={{
+                              fontWeight: 700,
+                              fontSize: '13px',
+                              marginTop: '4px',
+                            }}
+                          >
+                            1 × [FREE] {parsed.freeItem}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {!isDelivery && cleanedAddr && (
+                      <>
+                        <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+                        <div style={{ fontWeight: 700 }}>Note: {cleanedAddr}</div>
+                      </>
+                    )}
+                  </div>
+                );
+              }
+
+              // Full ORDER Receipt
+              return (
+                <div>
+                  <div style={{ textAlign: 'center' }}>
+                    <div style={{ fontWeight: 700, fontSize: '13px' }}>
+                      {RESTAURANT_INFO.name}
+                    </div>
+                    <div style={{ fontSize: '10.5px', marginTop: '2px' }}>
+                      {RESTAURANT_INFO.address}
+                    </div>
+                    <div style={{ fontSize: '10.5px' }}>
+                      Ph: +91 {RESTAURANT_INFO.whatsapp || RESTAURANT_INFO.phone}
+                    </div>
+                    <div style={{ fontWeight: 700, fontSize: '12px', marginTop: '4px' }}>
+                      ORDER RECEIPT
+                    </div>
+                  </div>
+
+                  <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+
+                  <div>
+                    <strong>Order:</strong> #{jobOrder.order_code}
+                  </div>
+                  <div>
+                    <strong>Date:</strong> {formatIstDateTime(jobOrder.created_at) || '-'}
+                  </div>
+                  <div>
+                    <strong>Payment:</strong> {jobOrder.payment_method || 'UPI'} |{' '}
+                    {String(jobOrder.payment_status || 'pending').toUpperCase()}
+                  </div>
+                  {jobOrder.utr && (
+                    <div>
+                      <strong>UTR / UPI Ref:</strong> {jobOrder.utr}
+                    </div>
+                  )}
+
+                  <div
+                    style={{
+                      border: '1px solid #000',
+                      padding: '4px',
+                      textAlign: 'center',
+                      fontWeight: 700,
+                      marginTop: '6px',
+                      marginBottom: '6px',
+                    }}
+                  >
+                    {paymentConfirmed ? (
+                      <>
+                        <div>PREPAID (UPI) — DO NOT COLLECT CASH</div>
+                        {jobOrder.utr && (
+                          <div style={{ fontSize: '10.5px', marginTop: '2px' }}>
+                            UTR: {jobOrder.utr}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div>UPI PAYMENT NOT VERIFIED — CHECK SOUNDBOX</div>
+                    )}
+                  </div>
+
+                  <div>
+                    <strong>Customer:</strong> {jobOrder.customer_name}
+                  </div>
+                  <div>
+                    <strong>Phone:</strong> +91 {jobOrder.customer_phone}
+                  </div>
+                  <div>
+                    <strong>Type:</strong>{' '}
+                    {isDelivery
+                      ? `5km Delivery${jobOrder.distance_km ? ` (${jobOrder.distance_km} km)` : ''}`
+                      : 'Self-Pickup'}
+                  </div>
+                  {isDelivery ? (
+                    <div>
+                      <strong>Address:</strong>{' '}
+                      {cleanedAddr || 'GPS Pin shared (see dashboard)'}
+                    </div>
+                  ) : (
+                    cleanedAddr &&
+                    cleanedAddr.toLowerCase() !== 'self-pickup at restaurant' && (
+                      <div>
+                        <strong>Notes:</strong> {cleanedAddr}
+                      </div>
+                    )
+                  )}
+
+                  <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+
+                  {parsed.unavailable ? (
+                    <div style={{ fontWeight: 700 }}>
+                      Items unavailable — check order details on screen
+                    </div>
+                  ) : parsed.items.length === 0 && !parsed.freeItem ? (
+                    <div>No items listed</div>
+                  ) : (
+                    <div>
+                      {parsed.items.map((item, idx) => (
+                        <div key={idx} style={{ marginBottom: '4px' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              gap: '6px',
+                            }}
+                          >
+                            <span style={{ fontWeight: 700 }}>
+                              {item.quantity} × {item.name}
+                              {item.variant ? ` (${item.variant})` : ''}
+                            </span>
+                            {item.lineTotal !== null && (
+                              <span style={{ whiteSpace: 'nowrap', fontWeight: 700 }}>
+                                Rs {item.lineTotal}
+                              </span>
+                            )}
+                          </div>
+                          {item.unitPrice !== null && (
+                            <div style={{ fontSize: '10px', paddingLeft: '8px' }}>
+                              @ Rs {item.unitPrice} each
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                      {parsed.freeItem && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            gap: '6px',
+                            marginTop: '4px',
+                            fontWeight: 700,
+                          }}
+                        >
+                          <span>1 × [FREE] {parsed.freeItem}</span>
+                          <span style={{ whiteSpace: 'nowrap' }}>Rs 0</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Subtotal</span>
+                    <span>Rs {jobOrder.subtotal}</span>
+                  </div>
+                  {Number(jobOrder.discount_amount) > 0 && (
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span>Discount</span>
+                      <span>-Rs {jobOrder.discount_amount}</span>
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Packing Fee</span>
+                    <span>Rs {packingFeeVal}</span>
+                  </div>
+
+                  <div style={{ borderTop: '1px solid #000', margin: '4px 0' }} />
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      fontWeight: 700,
+                      fontSize: '13px',
+                    }}
+                  >
+                    <span>FINAL TOTAL</span>
+                    <span>Rs {jobOrder.final_total}</span>
+                  </div>
+
+                  <div style={{ borderTop: '1px dashed #000', margin: '6px 0' }} />
+                  <div style={{ textAlign: 'center', fontSize: '10.5px' }}>
+                    Thank you for ordering direct!
+                  </div>
+                </div>
+              );
+            })()}
+          </div>,
+          document.body
+        )}
     </div>
   );
 };

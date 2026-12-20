@@ -224,3 +224,54 @@ button:active,
   padding-right: 1rem;
   font-size: 0.875rem;
 }
+
+/* ─── Thermal Receipt / KOT Print Portal ─────────────────────────────────────── */
+#vg-print-root {
+  display: none;
+}
+
+@media print {
+  @page {
+    size: 80mm auto;
+    margin: 0;
+  }
+
+  html,
+  body {
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #fff !important;
+    color: #000 !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  body > *:not(#vg-print-root) {
+    display: none !important;
+  }
+
+  #vg-print-root {
+    display: block !important;
+    width: var(--receipt-width, 80mm);
+    max-width: 100%;
+    margin: 0;
+    padding: 2mm 3mm 12mm 3mm;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    color: #000 !important;
+    background: #fff !important;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11.5px;
+    line-height: 1.35;
+    box-sizing: border-box;
+  }
+
+  #vg-print-root * {
+    color: #000 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+}
