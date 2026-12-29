@@ -276,17 +276,26 @@ export function getLocalFallbackMenuItems(): DbMenuItem[] {
   return localMenuItemsCache;
 }
 
+export interface MenuFetchResult {
+  items: DbMenuItem[];
+  fromDatabase: boolean;
+}
+
 /**
  * 1. SUPABASE SYNC & DAILY AUTO-RESET
- * Fetches menu items from Supabase `menu_items`.
- * Normalizes `is_completed = false` if `last_reset_date` is older than today.
+ * Fetches menu items from Supabase `menu_items` along with whether live DB data was returned.
+ * Filters out soft-deleted items (`is_deleted === true`) client-side after fallback checks
+ * unless `includeDeleted: true` is passed.
  */
-export async function fetchMenuItems(): Promise<DbMenuItem[]> {
+export async function fetchMenuItemsWithStatus(options?: {
+  includeDeleted?: boolean;
+}): Promise<MenuFetchResult> {
   const today = getTodayDateString();
+  const includeDeleted = Boolean(options?.includeDeleted);
 
   if (!supabase) {
     console.warn('Supabase not configured, using local fallback menu items.');
-    return getLocalFallbackMenuItems();
+    return { items: getLocalFallbackMenuItems(), fromDatabase: false };
   }
 
   try {
@@ -297,7 +306,7 @@ export async function fetchMenuItems(): Promise<DbMenuItem[]> {
 
     if (error || !data || data.length === 0) {
       console.warn('Could not fetch from Supabase menu_items, using local data:', error);
-      return getLocalFallbackMenuItems();
+      return { items: getLocalFallbackMenuItems(), fromDatabase: false };
     }
 
     // Daily auto-reset for presentation if last_reset_date is older than today
@@ -313,11 +322,22 @@ export async function fetchMenuItems(): Promise<DbMenuItem[]> {
       return item;
     });
 
-    return enrichMenuItems(normalizedData);
+    const visibleData = includeDeleted
+      ? normalizedData
+      : normalizedData.filter((item: DbMenuItem) => item.is_deleted !== true);
+
+    return { items: enrichMenuItems(visibleData), fromDatabase: true };
   } catch (err) {
     console.error('Error in fetchMenuItems:', err);
-    return getLocalFallbackMenuItems();
+    return { items: getLocalFallbackMenuItems(), fromDatabase: false };
   }
+}
+
+export async function fetchMenuItems(options?: {
+  includeDeleted?: boolean;
+}): Promise<DbMenuItem[]> {
+  const res = await fetchMenuItemsWithStatus(options);
+  return res.items;
 }
 
 // Attach local culinary descriptions, verified images, and bestseller badges from project data
@@ -1059,13 +1079,14 @@ export async function createOrder(
                 (item.name && d.name.toLowerCase().trim() === item.name.toLowerCase().trim())
             );
             if (dbItem) {
+              const isDeleted = dbItem.is_deleted === true;
               const isInactive = dbItem.is_active === false;
               const isOutOfStock = dbItem.in_stock === false;
-              const isUnavailable = dbItem.is_available === false;
+              const isUnavailable = dbItem.is_available === false || dbItem.available === false;
               const isCompleted = dbItem.is_completed === true;
               const isNotDirectEligible = dbItem.direct_order_eligible === false;
 
-              if (isInactive || isOutOfStock || isUnavailable || isCompleted || isNotDirectEligible) {
+              if (isDeleted || isInactive || isOutOfStock || isUnavailable || isCompleted || isNotDirectEligible) {
                 if (!soldOutItemIds.includes(item.id)) {
                   soldOutItemIds.push(item.id);
                 }
@@ -1097,13 +1118,14 @@ export async function createOrder(
           if (typeof localItem.price === 'number' && !livePriceMap.has(item.id)) {
             livePriceMap.set(item.id, Number(localItem.price));
           }
+          const isDeleted = localItem.is_deleted === true;
           const isInactive = localItem.is_active === false;
           const isOutOfStock = localItem.in_stock === false;
-          const isUnavailable = localItem.is_available === false;
+          const isUnavailable = localItem.is_available === false || localItem.available === false;
           const isCompleted = localItem.is_completed === true;
           const isNotDirectEligible = localItem.direct_order_eligible === false;
 
-          if (isInactive || isOutOfStock || isUnavailable || isCompleted || isNotDirectEligible) {
+          if (isDeleted || isInactive || isOutOfStock || isUnavailable || isCompleted || isNotDirectEligible) {
             if (!soldOutItemIds.includes(item.id)) {
               soldOutItemIds.push(item.id);
             }

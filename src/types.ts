@@ -130,6 +130,9 @@ export interface DbMenuItem {
   is_veg: boolean;
   direct_order_eligible: boolean;
   is_completed: boolean;
+  available?: boolean;
+  is_deleted?: boolean;
+  deleted_at?: string | null;
   last_reset_date: string;
   // Local presentation enhancements
   description?: string;

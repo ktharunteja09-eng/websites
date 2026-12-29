@@ -1,4 +1,4 @@
-import { CartItem, StoreOffer } from '../types';
+import { CartItem, DbMenuItem, StoreOffer } from '../types';
 import { getOrderAvailability } from './supabaseClient';
 
 export interface CartTotals {
@@ -98,6 +98,154 @@ export function getCanonicalSku(item: { id: number | string; sku?: string; size?
     return `dish-${idStr}${sizeSuffix}`;
   }
   return idStr;
+}
+
+export type CartRemovalReason = 'deleted' | 'sold_out' | 'ineligible';
+
+export interface RemovedCartItemInfo {
+  item: CartItem;
+  reason: CartRemovalReason;
+}
+
+function lookupLiveOverrideForCartItem(
+  cartItem: CartItem,
+  baseDishId: string,
+  rawBaseId: string,
+  canonicalSku: string,
+  liveOverrides?: Map<string, { available: boolean }>
+): { available: boolean } | null {
+  if (!liveOverrides || liveOverrides.size === 0) return null;
+  const candidates = [
+    canonicalSku,
+    String(cartItem.id).trim(),
+    String(cartItem.id).trim().toLowerCase(),
+    baseDishId,
+    rawBaseId,
+    /^\d+$/.test(rawBaseId) ? `dish-${rawBaseId}` : '',
+  ].filter(Boolean);
+
+  for (const key of candidates) {
+    const found = liveOverrides.get(key);
+    if (found) return found;
+  }
+  return null;
+}
+
+/**
+ * Reconciles cart items against live menu rows and optional live SKU overrides.
+ * Returns any items that are deleted, sold out, or no longer eligible for direct ordering.
+ */
+export function findUnorderableCartItems(
+  cartItems: CartItem[],
+  menuItems: DbMenuItem[],
+  options: {
+    isMenuFromDb: boolean;
+    liveOverrides?: Map<string, { available: boolean }>;
+    liveLoaded?: boolean;
+  }
+): { valid: CartItem[]; removed: RemovedCartItemInfo[] } {
+  if (!cartItems || cartItems.length === 0) {
+    return { valid: [], removed: [] };
+  }
+
+  const valid: CartItem[] = [];
+  const removed: RemovedCartItemInfo[] = [];
+
+  for (const cartItem of cartItems) {
+    const canonicalSku = getCanonicalSku(cartItem);
+    const baseDishId = canonicalSku.split(':')[0];
+    const rawBaseId = String(cartItem.id).split(':')[0].replace(/^group-/, '').trim();
+    const cleanCartName = cartItem.name.replace(/\s*\([^)]*\)/g, '').toLowerCase().trim();
+
+    const byId = menuItems.find(
+      (m) =>
+        (m.item_id && m.item_id === baseDishId) ||
+        String(m.id) === rawBaseId ||
+        String(m.id) === baseDishId
+    );
+    const found =
+      byId ||
+      menuItems.find(
+        (m) =>
+          (m.name && m.name.toLowerCase().trim() === cartItem.name.toLowerCase().trim()) ||
+          (m.name &&
+            m.name.replace(/\s*\([^)]*\)/g, '').toLowerCase().trim() === cleanCartName)
+      );
+
+    const liveOverride = lookupLiveOverrideForCartItem(
+      cartItem,
+      baseDishId,
+      rawBaseId,
+      canonicalSku,
+      options.liveOverrides
+    );
+
+    if (found?.is_deleted === true) {
+      removed.push({ item: cartItem, reason: 'deleted' });
+      continue;
+    }
+
+    if (options.isMenuFromDb && !found) {
+      removed.push({ item: cartItem, reason: 'deleted' });
+      continue;
+    }
+
+    if (found && found.direct_order_eligible === false) {
+      removed.push({ item: cartItem, reason: 'ineligible' });
+      continue;
+    }
+
+    const isSoldOutInMenu =
+      Boolean(found) &&
+      (found!.is_completed === true ||
+        found!.available === false ||
+        (found as unknown as { in_stock?: boolean }).in_stock === false);
+    const isSoldOutInLive = Boolean(options.liveLoaded && liveOverride?.available === false);
+
+    if (isSoldOutInMenu || isSoldOutInLive) {
+      removed.push({ item: cartItem, reason: 'sold_out' });
+      continue;
+    }
+
+    if (
+      options.liveLoaded &&
+      options.liveOverrides &&
+      options.liveOverrides.size > 0 &&
+      !liveOverride
+    ) {
+      removed.push({ item: cartItem, reason: 'deleted' });
+      continue;
+    }
+
+    valid.push(cartItem);
+  }
+
+  return { valid, removed };
+}
+
+/**
+ * Formats a clear, non-alarming notice listing every removed item and why.
+ */
+export function formatCartRemovalNotice(removed: RemovedCartItemInfo[]): string {
+  if (!removed || removed.length === 0) return '';
+
+  const reasonPhrase: Record<CartRemovalReason, string> = {
+    deleted: 'no longer available',
+    sold_out: 'currently sold out',
+    ineligible: 'no longer available for direct ordering',
+  };
+
+  const uniqueReasons = Array.from(new Set(removed.map((r) => r.reason)));
+  if (uniqueReasons.length === 1) {
+    const names = removed.map((r) => r.item.name).join(', ');
+    const verb = removed.length === 1 ? 'is' : 'are';
+    const pastVerb = removed.length === 1 ? 'was' : 'were';
+    return `${names} ${verb} ${reasonPhrase[uniqueReasons[0]]} and ${pastVerb} removed from your cart.`;
+  }
+
+  const parts = removed.map((r) => `${r.item.name} (${reasonPhrase[r.reason]})`);
+  const pastVerb = removed.length === 1 ? 'was' : 'were';
+  return `${parts.join(', ')} ${pastVerb} removed from your cart.`;
 }
 
 /**

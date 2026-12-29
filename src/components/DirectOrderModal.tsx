@@ -6,7 +6,7 @@ import {
   isNetworkError,
   WHATSAPP_NUMBER,
   getOrderAvailability,
-  fetchMenuItems,
+  fetchMenuItemsWithStatus,
   mapOrderErrorToMessage,
 } from '../utils/supabaseClient';
 import {
@@ -15,7 +15,13 @@ import {
   findSkuOverride,
 } from '../hooks/useLiveMenu';
 import QRCode from 'qrcode';
-import { calculateTotals, isRestaurantOpen, getCanonicalSku } from '../utils/cartMath';
+import {
+  calculateTotals,
+  isRestaurantOpen,
+  getCanonicalSku,
+  findUnorderableCartItems,
+  formatCartRemovalNotice,
+} from '../utils/cartMath';
 import { useScrollLock } from '../utils/scrollLock';
 import {
   X,
@@ -150,6 +156,7 @@ interface DirectOrderModalProps {
   onRemoveItem?: (id: number | string) => void;
   onClearCart: (force?: boolean) => void;
   onUpdateItemPrice?: (id: number | string, newPrice: number) => void;
+  onCartReconciledNotice?: (message: string) => void;
   offer: StoreOffer | null;
   orderType: OrderType;
   userDistanceKm: number | null;
@@ -165,6 +172,7 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
   onRemoveItem,
   onClearCart,
   onUpdateItemPrice,
+  onCartReconciledNotice,
   offer,
   orderType,
   userDistanceKm,
@@ -342,42 +350,23 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
   // Pre-Checkout Inventory Check state
   const [soldOutItemIds, setSoldOutItemIds] = useState<(number | string)[]>([]);
 
-  // Pre-flight check: Re-fetch availability and prune sold-out items
+  // Pre-flight check: Re-fetch live menu + overrides and prune deleted, sold-out, or ineligible items
   const checkAndPruneSoldOutItems = async (currentItems: CartItem[]): Promise<boolean> => {
     if (!currentItems || currentItems.length === 0) return true;
     try {
-      const freshMenu = await fetchMenuItems();
-      if (!freshMenu || freshMenu.length === 0) return true;
+      const [liveSnap, menuRes] = await Promise.all([
+        refreshLiveMenu(true),
+        fetchMenuItemsWithStatus(),
+      ]);
 
-      const removedNames: string[] = [];
-      const removedIds: (number | string)[] = [];
+      const { removed } = findUnorderableCartItems(currentItems, menuRes.items, {
+        isMenuFromDb: menuRes.fromDatabase,
+        liveOverrides: liveSnap?.overrides,
+        liveLoaded: liveSnap?.loaded,
+      });
 
-      for (const item of currentItems) {
-        const canonicalSku = getCanonicalSku(item);
-        const baseId = String(item.id).split(':')[0].replace(/^group-/, '').trim();
-        const baseDishId = canonicalSku.split(':')[0];
-        const cleanItemName = item.name.replace(/\s*\([^)]*\)/g, '').toLowerCase().trim();
-        const found = freshMenu.find(
-          (m) =>
-            String(m.id) === baseId ||
-            (m.item_id && m.item_id === baseDishId) ||
-            (m.name && m.name.toLowerCase().trim() === item.name.toLowerCase().trim()) ||
-            (m.name && m.name.replace(/\s*\([^)]*\)/g, '').toLowerCase().trim() === cleanItemName)
-        );
-
-        const isSoldOut =
-          found &&
-          (found.is_completed === true ||
-            (found as any).available === false ||
-            (found as any).in_stock === false);
-
-        if (isSoldOut) {
-          removedNames.push(item.name);
-          removedIds.push(item.id);
-        }
-      }
-
-      if (removedIds.length > 0) {
+      if (removed.length > 0) {
+        const removedIds = removed.map((r) => r.item.id);
         removedIds.forEach((id) => {
           if (onRemoveItem) {
             onRemoveItem(id);
@@ -389,16 +378,21 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
           }
         });
 
-        const namesText = removedNames.join(', ');
-        const bannerText = `${namesText} is currently sold out. It has been removed from your cart.`;
+        const bannerText = formatCartRemovalNotice(removed);
         setSoldOutBanner(bannerText);
+        if (checkoutStep === 'payment') {
+          setCheckoutStep('form');
+          setActiveOrder(null);
+        }
 
         const remainingCount = currentItems.length - removedIds.length;
         if (remainingCount <= 0) {
-          onClose();
-          if (typeof window !== 'undefined') {
+          if (onCartReconciledNotice) {
+            onCartReconciledNotice(bannerText);
+          } else if (typeof window !== 'undefined') {
             window.alert(bannerText);
           }
+          onClose();
           return false;
         }
 
@@ -407,34 +401,40 @@ export const DirectOrderModal: React.FC<DirectOrderModalProps> = ({
 
       return true;
     } catch (err) {
-      console.warn('Sold out preflight check error:', err);
+      console.warn('Cart reconciliation preflight check error:', err);
       return true;
     }
   };
 
-  // Pre-flight check when checkout modal opens: force refresh live menu & sync live prices
+  // Pre-flight check when checkout modal opens: force refresh live menu, reconcile cart & sync live prices
   useEffect(() => {
     if (!isOpen || typeof window === 'undefined') return;
-    refreshLiveMenu(true);
+    let isMounted = true;
     setPriceConfirmed(false);
     setConfirmedServerTotal(null);
-    checkAndPruneSoldOutItems(items);
 
-    // Sync any live price overrides immediately so modal opens with correct prices
-    const snap = getLiveMenuSnapshot();
-    if (snap && snap.overrides && onUpdateItemPrice) {
-      items.forEach((item) => {
-        const override = findSkuOverride(item.id, snap.overrides);
-        if (
-          override &&
-          typeof override.price === 'number' &&
-          override.price > 0 &&
-          override.price !== item.price
-        ) {
-          onUpdateItemPrice(item.id, override.price);
-        }
-      });
-    }
+    checkAndPruneSoldOutItems(items).then(() => {
+      if (!isMounted) return;
+      // Sync any live price overrides immediately so modal opens with correct prices
+      const snap = getLiveMenuSnapshot();
+      if (snap && snap.overrides && onUpdateItemPrice) {
+        items.forEach((item) => {
+          const override = findSkuOverride(item.id, snap.overrides);
+          if (
+            override &&
+            typeof override.price === 'number' &&
+            override.price > 0 &&
+            override.price !== item.price
+          ) {
+            onUpdateItemPrice(item.id, override.price);
+          }
+        });
+      }
+    });
+
+    return () => {
+      isMounted = false;
+    };
   }, [isOpen]);
 
   useEffect(() => {
@@ -953,35 +953,16 @@ _Please reply "CONFIRMED" to start preparing my order._`;
     setIsSubmittingOrder(true);
 
     try {
-      // Re-sync with latest live data immediately before submit
-      try {
-        await refreshLiveMenu(true);
-      } catch {}
+      // Re-sync with latest live menu & prune deleted/sold-out/ineligible items before order submission
+      const stillValid = await checkAndPruneSoldOutItems(items);
+      if (!stillValid) {
+        setIsSubmittingOrder(false);
+        return;
+      }
 
       const liveSnapshot = getLiveMenuSnapshot();
       if (liveSnapshot && liveSnapshot.overrides) {
-        // 1. Check availability
-        const soldOutIds: (number | string)[] = [];
-        const soldOutNames: string[] = [];
-
-        for (const item of items) {
-          const override = findSkuOverride(item.id, liveSnapshot.overrides);
-          if (override && override.available === false) {
-            soldOutIds.push(item.id);
-            soldOutNames.push(item.name);
-          }
-        }
-
-        if (soldOutIds.length > 0) {
-          setIsSubmittingOrder(false);
-          setSoldOutItemIds(soldOutIds);
-          const bannerText = `${soldOutNames.join(', ')} is currently sold out. Please remove it from your cart.`;
-          setSoldOutBanner(bannerText);
-          setFormError(bannerText);
-          return;
-        }
-
-        // 2. Check if price changed vs what customer currently has in cart
+        // Check if price changed vs what customer currently has in cart
         let hasPriceDiff = false;
         for (const item of items) {
           const override = findSkuOverride(item.id, liveSnapshot.overrides);
@@ -1134,10 +1115,16 @@ _Please reply "CONFIRMED" to start preparing my order._`;
           return;
         }
 
-        if (saveResult.status === 'item_unavailable' || saveResult.error === 'OUT_OF_STOCK') {
-          const unavailableList = saveResult.unavailableItems || [];
-          const namesText = unavailableList.length > 0 ? unavailableList.join(', ') : 'One or more items';
-          const bannerText = `${namesText} is currently sold out. It has been removed from your cart.`;
+        if (
+          saveResult.status === 'item_unavailable' ||
+          saveResult.status === 'unknown_item' ||
+          saveResult.error === 'OUT_OF_STOCK'
+        ) {
+          const unavailableList =
+            saveResult.unavailableItems || saveResult.unknownItems || [];
+          const namesText =
+            unavailableList.length > 0 ? unavailableList.join(', ') : 'One or more items';
+          const bannerText = `${namesText} is no longer available and was removed from your cart.`;
           setSoldOutBanner(bannerText);
 
           let removedCount = 0;
@@ -1160,10 +1147,12 @@ _Please reply "CONFIRMED" to start preparing my order._`;
           });
 
           if (items.length - removedCount <= 0) {
-            onClose();
-            if (typeof window !== 'undefined') {
+            if (onCartReconciledNotice) {
+              onCartReconciledNotice(bannerText);
+            } else if (typeof window !== 'undefined') {
               window.alert(bannerText);
             }
+            onClose();
             return;
           }
           return;
@@ -1937,18 +1926,27 @@ _Please reply "CONFIRMED" to start preparing my order._`;
               onSubmit={handleProceedToPayment}
               className="space-y-4"
             >
-              {/* Sold-out Clear Banner */}
+              {/* Cart Reconciliation / Availability Notice Banner */}
               {soldOutBanner && (
-                <div className="bg-red-50 border-2 border-red-500 rounded-2xl p-3.5 sm:p-4 text-left shadow-sm animate-fade-in flex items-start gap-3">
-                  <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
-                  <div className="space-y-1">
-                    <h4 className="text-xs sm:text-sm font-bold text-red-950">
-                      Sold-Out Notice
-                    </h4>
-                    <p className="text-[11px] sm:text-xs text-red-800 leading-relaxed font-semibold">
-                      {soldOutBanner}
-                    </p>
+                <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 sm:p-4 text-left shadow-xs animate-fade-in flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 sm:w-5 sm:h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <h4 className="text-xs sm:text-sm font-bold text-amber-950">
+                        Item Availability Update
+                      </h4>
+                      <p className="text-[11px] sm:text-xs text-amber-900 leading-relaxed font-medium">
+                        {soldOutBanner}
+                      </p>
+                    </div>
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setSoldOutBanner('')}
+                    className="text-amber-800 hover:text-amber-950 text-xs font-bold underline shrink-0"
+                  >
+                    Dismiss
+                  </button>
                 </div>
               )}
 

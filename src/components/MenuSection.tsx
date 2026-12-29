@@ -24,7 +24,7 @@ import { motion } from 'motion/react';
 import { MenuCategoryType, DbMenuItem, CartItem, StoreOffer, OrderType } from '../types';
 import { useLiveMenu } from '../hooks/useLiveMenu';
 import {
-  fetchMenuItems,
+  fetchMenuItemsWithStatus,
   fetchStoreOffer,
   getLocalFallbackMenuItems,
   calculateHaversineDistanceKm,
@@ -34,6 +34,7 @@ import {
   SWIGGY_URL,
   ZOMATO_URL,
 } from '../utils/supabaseClient';
+import { findUnorderableCartItems, formatCartRemovalNotice } from '../utils/cartMath';
 import { FloatingCartBar } from './FloatingCartBar';
 import { DirectOrderModal } from './DirectOrderModal';
 import { PriceComparisonModal } from './PriceComparisonModal';
@@ -46,7 +47,7 @@ import { MenuFloatingButton } from './menu/MenuFloatingButton';
 import { groupDishesForMobile, GroupedMobileDish, ItemVariantOption } from '../utils/menuVariants';
 
 export const MenuSection: React.FC = () => {
-  const { getPrice, getMrp, getSavings, isAvailable, sale, refetch: refetchLiveMenu } = useLiveMenu();
+  const { loaded: liveMenuLoaded, overrides: liveOverrides, getPrice, getMrp, getSavings, isAvailable, sale, refetch: refetchLiveMenu } = useLiveMenu();
   const [selectedCategory, setSelectedCategory] = useState<MenuCategoryType>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [dietFilter, setDietFilter] = useState<'all' | 'veg' | 'non-veg'>('all');
@@ -65,8 +66,11 @@ export const MenuSection: React.FC = () => {
 
   // Supabase Data (Pre-initialized with fallback menu for complete static HTML pre-rendering)
   const [dishes, setDishes] = useState<DbMenuItem[]>(() => getLocalFallbackMenuItems());
+  const [dishesFromDb, setDishesFromDb] = useState<boolean>(false);
   const [offer, setOffer] = useState<StoreOffer | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  const pendingSavedCartRef = React.useRef<Array<{ sku: string; quantity: number; size?: string }>>([]);
+  const isRefreshingMenuRef = React.useRef<boolean>(false);
 
   // Ordering & Geolocation State
   const [orderingMode, setOrderingMode] = useState<'none' | 'delivery' | 'pickup'>('none');
@@ -132,7 +136,9 @@ export const MenuSection: React.FC = () => {
               MENU_ITEMS.find((m) => m.id === baseKey || m.id === rawId);
 
             if (!catalogMatch) {
-              hadDropped = true;
+              // Defer unknown dish-* / numeric IDs until live DB menu resolves
+              // so newly added DB items are preserved across reloads while deleted items get a clear notice.
+              pendingSavedCartRef.current.push({ sku: rawId, quantity: qty, size: raw.size });
               continue;
             }
 
@@ -170,17 +176,22 @@ export const MenuSection: React.FC = () => {
   useEffect(() => {
     if (!cartHydrated || typeof window === 'undefined') return;
     try {
-      const serialized = cartItems.map((item) => ({
+      const activeSerialized = cartItems.map((item) => ({
         sku: String(item.id),
         quantity: item.quantity,
         size: item.size,
       }));
+      // Preserve pending entries until DB load resolves them cleanly
+      const serialized =
+        pendingSavedCartRef.current.length > 0 && !dishesFromDb
+          ? [...activeSerialized, ...pendingSavedCartRef.current]
+          : activeSerialized;
       localStorage.setItem('cart', JSON.stringify(serialized));
       window.dispatchEvent(
         new CustomEvent('cart-updated', { detail: { count: cartItems.length } })
       );
     } catch {}
-  }, [cartItems, cartHydrated]);
+  }, [cartItems, cartHydrated, dishesFromDb]);
 
   // Keep in-memory cart prices synchronized with live prices
   useEffect(() => {
@@ -199,19 +210,114 @@ export const MenuSection: React.FC = () => {
     });
   }, [getPrice, cartHydrated]);
 
+  // Reconcile cart against live DB menu & live availability overrides whenever either updates
+  useEffect(() => {
+    if (!cartHydrated || (!dishesFromDb && !liveMenuLoaded)) return;
+
+    // Resolve any saved dish-* items that weren't in static fallback catalog (newly added DB dishes)
+    if (dishesFromDb && pendingSavedCartRef.current.length > 0) {
+      const pendingEntries = [...pendingSavedCartRef.current];
+      pendingSavedCartRef.current = [];
+
+      const resolvedNewItems: CartItem[] = [];
+      let unresolvedCount = 0;
+
+      for (const raw of pendingEntries) {
+        const [baseKey, variantSize] = raw.sku.split(':');
+        const dbMatch = dishes.find(
+          (d) =>
+            (d.item_id && (d.item_id === baseKey || d.item_id === raw.sku)) ||
+            String(d.id) === baseKey ||
+            String(d.id) === raw.sku
+        );
+
+        if (
+          !dbMatch ||
+          dbMatch.is_deleted === true ||
+          dbMatch.is_completed === true ||
+          dbMatch.available === false ||
+          !dbMatch.direct_order_eligible
+        ) {
+          unresolvedCount++;
+          continue;
+        }
+
+        const currentPrice = getPrice(dbMatch.item_id || dbMatch.id, Number(dbMatch.price) || 0);
+        const sizeLabel =
+          raw.size ||
+          (variantSize ? variantSize.charAt(0).toUpperCase() + variantSize.slice(1) : undefined);
+        const itemName =
+          sizeLabel && !dbMatch.name.includes(`(${sizeLabel})`)
+            ? `${dbMatch.name} (${sizeLabel})`
+            : dbMatch.name;
+
+        resolvedNewItems.push({
+          id: raw.sku,
+          sku: dbMatch.item_id ? (variantSize ? `${dbMatch.item_id}:${variantSize}` : dbMatch.item_id) : raw.sku,
+          name: itemName,
+          category: dbMatch.category,
+          price: currentPrice,
+          quantity: raw.quantity,
+          isVeg: dbMatch.is_veg,
+          size: sizeLabel,
+        });
+      }
+
+      if (resolvedNewItems.length > 0) {
+        setCartItems((prev) => {
+          const existingIds = new Set(prev.map((i) => String(i.id)));
+          const additions = resolvedNewItems.filter((i) => !existingIds.has(String(i.id)));
+          return additions.length > 0 ? [...prev, ...additions] : prev;
+        });
+      }
+
+      if (unresolvedCount > 0) {
+        setCartNotice('Some items are no longer available and were removed from your cart.');
+      }
+      return;
+    }
+
+    if (cartItems.length === 0) return;
+
+    const { valid, removed } = findUnorderableCartItems(cartItems, dishes, {
+      isMenuFromDb: dishesFromDb,
+      liveOverrides,
+      liveLoaded: liveMenuLoaded,
+    });
+
+    if (removed.length > 0) {
+      setCartItems(valid);
+      setCartNotice(formatCartRemovalNotice(removed));
+
+      // If live overrides signaled a newly deleted item while stale dishes still held it, refresh visible dishes
+      if (liveMenuLoaded && !isRefreshingMenuRef.current) {
+        isRefreshingMenuRef.current = true;
+        fetchMenuItemsWithStatus()
+          .then((res) => {
+            setDishes(res.items);
+            setDishesFromDb(res.fromDatabase);
+          })
+          .finally(() => {
+            isRefreshingMenuRef.current = false;
+          });
+      }
+    }
+  }, [cartHydrated, dishes, dishesFromDb, liveMenuLoaded, liveOverrides, cartItems, getPrice]);
+
   // Fetch Menu & Store Offer from Supabase (with daily auto-reset)
   useEffect(() => {
     let isMounted = true;
 
     async function loadData() {
       setLoading(true);
-      const [fetchedItems, fetchedOffer] = await Promise.all([
-        fetchMenuItems(),
+      const [menuRes, fetchedOffer] = await Promise.all([
+        fetchMenuItemsWithStatus(),
         fetchStoreOffer(),
       ]);
 
       if (!isMounted) return;
-      setDishes(fetchedItems);
+      setDishes(menuRes.items);
+      setDishesFromDb(menuRes.fromDatabase);
       setOffer(fetchedOffer);
       setLoading(false);
     }
@@ -381,7 +487,7 @@ export const MenuSection: React.FC = () => {
         );
       }
       const dishIdStr = String(dish.id);
-      const dishSku = dishIdStr.startsWith('dish-') ? dishIdStr : `dish-${dishIdStr}`;
+      const dishSku = dish.item_id || (dishIdStr.startsWith('dish-') ? dishIdStr : `dish-${dishIdStr}`);
       return [
         ...prev,
         {
@@ -483,6 +589,11 @@ export const MenuSection: React.FC = () => {
   // Filtered menu items
   const filteredDishes = useMemo(() => {
     return dishes.filter((item) => {
+      // Never render soft-deleted items on the public menu
+      if (item.is_deleted === true) {
+        return false;
+      }
+
       // Direct delivery filter toggle
       if (isUnlocked && showEligibleOnly && !item.direct_order_eligible) {
         return false;
@@ -514,8 +625,10 @@ export const MenuSection: React.FC = () => {
 
   // Category dish counts
   const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: dishes.length };
+    const counts: Record<string, number> = { all: 0 };
     dishes.forEach((d) => {
+      if (d.is_deleted === true) return;
+      counts.all += 1;
       counts[d.category] = (counts[d.category] || 0) + 1;
     });
     return counts;
@@ -1537,6 +1650,7 @@ export const MenuSection: React.FC = () => {
         onRemoveItem={handleRemoveItem}
         onClearCart={handleClearCart}
         onUpdateItemPrice={handleUpdateItemPrice}
+        onCartReconciledNotice={(msg) => setCartNotice(msg)}
         offer={offer}
         orderType={orderingMode === 'pickup' ? 'SELF_PICKUP' : 'DELIVERY_5KM'}
         userDistanceKm={userDistanceKm}
