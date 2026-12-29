@@ -55,7 +55,7 @@ export const ContactSection: React.FC = () => {
                   </h3>
                   <div className="mt-1">
                     <a
-                      href="tel:7947142432"
+                      href={`tel:${RESTAURANT_INFO.phone}`}
                       id="contact-phone-link"
                       className="text-lg sm:text-xl font-bold text-[#1C1C1C] hover:text-[#D3452B] transition-colors"
                     >

@@ -1046,8 +1046,8 @@ export const MenuSection: React.FC = () => {
               <p className="text-xs sm:text-sm font-semibold text-[#2E4823] flex items-center justify-center gap-1.5">
                 <Phone className="w-3.5 h-3.5 text-[#D3452B]" />
                 Prefer to call? Order directly at{' '}
-                <a href="tel:7947142432" className="text-[#D3452B] hover:underline font-bold">
-                  7947142432
+                <a href={`tel:${RESTAURANT_INFO.phone}`} className="text-[#D3452B] hover:underline font-bold">
+                  {RESTAURANT_INFO.phone}
                 </a>{' '}
                 for takeaway!
               </p>
@@ -1498,8 +1498,8 @@ export const MenuSection: React.FC = () => {
             <p className="text-xs sm:text-sm font-semibold text-[#2E4823] flex items-center justify-center gap-1.5">
               <Phone className="w-3.5 h-3.5 text-[#D3452B]" />
               Prefer to call? Order directly at{' '}
-              <a href="tel:7947142432" className="text-[#D3452B] hover:underline font-bold">
-                7947142432
+              <a href={`tel:${RESTAURANT_INFO.phone}`} className="text-[#D3452B] hover:underline font-bold">
+                {RESTAURANT_INFO.phone}
               </a>{' '}
               for takeaway!
             </p>

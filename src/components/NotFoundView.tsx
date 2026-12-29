@@ -70,11 +70,11 @@ export const NotFoundView: React.FC<NotFoundViewProps> = ({ onBackHome, onNaviga
           </button>
 
           <a
-            href="tel:7947142432"
+            href={`tel:${RESTAURANT_INFO.phone}`}
             className="w-full sm:w-auto min-w-[200px] min-h-[48px] px-8 py-3 rounded-full bg-[#F7F3EB] hover:bg-[#ede7db] text-[#1C1C1C] font-semibold text-sm border border-[#2E4823]/15 flex items-center justify-center gap-2 transition-all"
           >
             <Phone className="w-4 h-4 text-[#D3452B]" />
-            <span>Call: 7947142432</span>
+            <span>Call: {RESTAURANT_INFO.phone}</span>
           </a>
         </div>
 

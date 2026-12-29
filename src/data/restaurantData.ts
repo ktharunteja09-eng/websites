@@ -9,7 +9,7 @@ export const RESTAURANT_INFO: RestaurantInfo = {
   tagline: "Authentic Flavor, Fresh Ingredients",
   address: "Plot 157, Near Ramana Vilas Circle, Srikalahasthi Road, Renigunta, Tirupati-517520, Andhra Pradesh",
   landmark: "Opposite HP Petrol Pump, Renigunta & Mangalam Road Junction",
-  phone: "7947142432",
+  phone: "8919505126",
   whatsapp: "8919505126",
   email: "vaibhavgrand91@gmail.com",
   instagramHandle: "@vaibh_avgrand",

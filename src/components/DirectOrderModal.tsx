@@ -892,7 +892,7 @@ ${itemsFormatted}
 *TOTAL PAYABLE:* *Rs ${order.final_total}*
 --------------------------------
 *Vaibhav Grand Direct Order*
-Need help? Call our support desk: +91 7947142432
+Need help? Call our support desk: +91 ${RESTAURANT_INFO.phone}
 _Please reply "CONFIRMED" to start preparing my order._`;
   };
 
