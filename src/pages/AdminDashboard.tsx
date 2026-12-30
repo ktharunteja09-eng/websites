@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { DbMenuItem, StoreOffer, DbOrder } from '../types';
-import { RESTAURANT_INFO } from '../data/restaurantData';
+import { RESTAURANT_INFO, MENU_CATEGORIES } from '../data/restaurantData';
 import {
   OrderBucket,
   PrintJob,
@@ -21,8 +21,13 @@ import {
 } from '../utils/receiptPrint';
 import {
   fetchMenuItems,
+  fetchMenuItemsWithStatus,
   updateMenuItem,
   morningResetAllMenuItems,
+  adminAddMenuItem,
+  adminEditMenuItemDetails,
+  adminSetMenuItemDeleted,
+  VALID_MENU_CATEGORY_SLUGS,
   fetchStoreOffer,
   updateStoreOffer,
   fetchOrders,
@@ -60,7 +65,10 @@ import {
   Printer,
   MapPin,
   X,
-  Ban
+  Ban,
+  Plus,
+  Pencil,
+  Trash2
 } from 'lucide-react';
 
 interface AdminDashboardProps {
@@ -140,11 +148,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
 
   // Tab 1: Menu Items
   const [menuItems, setMenuItems] = useState<DbMenuItem[]>([]);
+  const [deletedMenuItems, setDeletedMenuItems] = useState<DbMenuItem[]>([]);
+  const [menuSubTab, setMenuSubTab] = useState<'active' | 'deleted'>('active');
+  const [deletedMenuLoading, setDeletedMenuLoading] = useState(false);
   const [menuSearch, setMenuSearch] = useState('');
   const [menuFilter, setMenuFilter] = useState<'all' | 'delivery' | 'completed'>('all');
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [isResettingMorning, setIsResettingMorning] = useState(false);
   const [menuUpdateToast, setMenuUpdateToast] = useState('');
+  const [menuToastIsError, setMenuToastIsError] = useState(false);
+  const menuToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Add Item Modal State
+  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
+  const [addName, setAddName] = useState('');
+  const [addCategory, setAddCategory] = useState<string>(VALID_MENU_CATEGORY_SLUGS[0]);
+  const [addIsVeg, setAddIsVeg] = useState<boolean>(true);
+  const [addPrice, setAddPrice] = useState('');
+  const [addAggregatorPrice, setAddAggregatorPrice] = useState('');
+  const [addDirectEligible, setAddDirectEligible] = useState<boolean>(true);
+  const [addError, setAddError] = useState('');
+  const [isAddingItem, setIsAddingItem] = useState(false);
+
+  // Edit Item Details Modal State (name, category, is_veg only)
+  const [editingDetailsDish, setEditingDetailsDish] = useState<DbMenuItem | null>(null);
+  const [editDetailsName, setEditDetailsName] = useState('');
+  const [editDetailsCategory, setEditDetailsCategory] = useState<string>(VALID_MENU_CATEGORY_SLUGS[0]);
+  const [editDetailsIsVeg, setEditDetailsIsVeg] = useState<boolean>(true);
+  const [editDetailsError, setEditDetailsError] = useState('');
+  const [isSavingEditDetails, setIsSavingEditDetails] = useState(false);
+
+  // Soft-Delete Confirmation & Restore Concurrency State
+  const [deletingDish, setDeletingDish] = useState<DbMenuItem | null>(null);
+  const [deleteError, setDeleteError] = useState('');
+  const [isDeletingDish, setIsDeletingDish] = useState(false);
+  const [restoringItemKeys, setRestoringItemKeys] = useState<Set<string>>(() => new Set());
+
+  // Valid 30 category options built strictly from confirmed slugs
+  const menuCategoryOptions = useMemo(() => {
+    const allowedSet = new Set<string>(VALID_MENU_CATEGORY_SLUGS);
+    return MENU_CATEGORIES.filter((c) => c.id !== 'all' && allowedSet.has(c.id));
+  }, []);
+
+  const validCategorySlugSet = useMemo(() => new Set<string>(VALID_MENU_CATEGORY_SLUGS), []);
+
+  const categoryLabelMap = useMemo(() => {
+    const map = new Map<string, string>();
+    menuCategoryOptions.forEach((c) => map.set(c.id, c.label));
+    return map;
+  }, [menuCategoryOptions]);
 
   // Dynamically derive unique categories from loaded menu items
   const uniqueCategories = useMemo(() => {
@@ -225,6 +277,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
         clearTimeout(orderToastTimerRef.current);
         orderToastTimerRef.current = null;
       }
+      if (menuToastTimerRef.current) {
+        clearTimeout(menuToastTimerRef.current);
+        menuToastTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -300,18 +356,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
     }
   }, [newOrderAlertCount, isAuthenticated]);
 
+  const loadActiveMenu = async () => {
+    const res = await fetchMenuItemsWithStatus();
+    setMenuItems(res.items);
+  };
+
+  const loadDeletedMenu = async () => {
+    setDeletedMenuLoading(true);
+    try {
+      const res = await fetchMenuItemsWithStatus({ includeDeleted: true });
+      setDeletedMenuItems(res.items.filter((item) => item.is_deleted === true));
+    } finally {
+      setDeletedMenuLoading(false);
+    }
+  };
+
   // Fetch initial data
   useEffect(() => {
     let isMounted = true;
 
     async function loadData() {
-      const [fetchedItems, fetchedOffer] = await Promise.all([
-        fetchMenuItems(),
-        fetchStoreOffer()
+      const [activeRes, allRes, fetchedOffer] = await Promise.all([
+        fetchMenuItemsWithStatus(),
+        fetchMenuItemsWithStatus({ includeDeleted: true }),
+        fetchStoreOffer(),
       ]);
 
       if (!isMounted) return;
-      setMenuItems(fetchedItems);
+      setMenuItems(activeRes.items);
+      setDeletedMenuItems(allRes.items.filter((item) => item.is_deleted === true));
       setOffer(fetchedOffer);
     }
 
@@ -589,9 +662,238 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
     setIsResettingMorning(false);
   };
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, isError = false) => {
+    if (menuToastTimerRef.current) {
+      clearTimeout(menuToastTimerRef.current);
+      menuToastTimerRef.current = null;
+    }
+    setMenuToastIsError(isError);
     setMenuUpdateToast(msg);
-    setTimeout(() => setMenuUpdateToast(''), 3500);
+    menuToastTimerRef.current = setTimeout(() => {
+      setMenuUpdateToast('');
+      setMenuToastIsError(false);
+      menuToastTimerRef.current = null;
+    }, 3500);
+  };
+
+  const getMenuCrudItemKey = (dish: DbMenuItem) => dish.item_id || String(dish.id);
+
+  // Add Item handlers
+  const handleOpenAddModal = () => {
+    setAddName('');
+    setAddCategory(
+      selectedCategory !== 'All' && validCategorySlugSet.has(selectedCategory)
+        ? selectedCategory
+        : VALID_MENU_CATEGORY_SLUGS[0]
+    );
+    setAddIsVeg(true);
+    setAddPrice('');
+    setAddAggregatorPrice('');
+    setAddDirectEligible(true);
+    setAddError('');
+    setIsAddModalOpen(true);
+  };
+
+  const handleCloseAddModal = () => {
+    if (isAddingItem) return;
+    setIsAddModalOpen(false);
+    setAddError('');
+  };
+
+  const handleSubmitAddItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isAddingItem) return;
+
+    const trimmedName = addName.trim();
+    if (trimmedName.length < 2 || trimmedName.length > 120) {
+      setAddError('Dish name must be between 2 and 120 characters.');
+      return;
+    }
+
+    const trimmedCategory = addCategory.trim();
+    if (!validCategorySlugSet.has(trimmedCategory)) {
+      setAddError('Invalid category slug.');
+      return;
+    }
+
+    const priceNum = Number(addPrice);
+    if (!addPrice.trim() || Number.isNaN(priceNum) || priceNum < 1 || priceNum > 99999) {
+      setAddError('Price must be between 1 and 99999.');
+      return;
+    }
+
+    let aggPriceNum: number | null = null;
+    if (addAggregatorPrice.trim() !== '') {
+      const parsedAgg = Number(addAggregatorPrice);
+      if (Number.isNaN(parsedAgg) || parsedAgg < priceNum) {
+        setAddError('Aggregator price must be greater than or equal to direct price.');
+        return;
+      }
+      aggPriceNum = parsedAgg;
+    }
+
+    setAddError('');
+    setIsAddingItem(true);
+    try {
+      const res = await adminAddMenuItem(
+        {
+          name: trimmedName,
+          category: trimmedCategory,
+          price: priceNum,
+          isVeg: addIsVeg,
+          aggregatorPrice: aggPriceNum,
+          directOrderEligible: addDirectEligible,
+        },
+        currentPin
+      );
+
+      if (!res.success) {
+        setAddError(res.error || 'Failed to add menu item.');
+        return;
+      }
+
+      setIsAddModalOpen(false);
+      await loadActiveMenu();
+      showToast(`Added ${res.item_id || 'item'}: ${res.name || trimmedName}`);
+    } finally {
+      setIsAddingItem(false);
+    }
+  };
+
+  // Edit Item Details handlers (name, category, is_veg only)
+  const handleOpenEditDetailsModal = (dish: DbMenuItem) => {
+    if (dish.is_deleted) return;
+    setEditingDetailsDish(dish);
+    setEditDetailsName(dish.name);
+    setEditDetailsCategory(dish.category);
+    setEditDetailsIsVeg(Boolean(dish.is_veg));
+    setEditDetailsError('');
+  };
+
+  const handleCloseEditDetailsModal = () => {
+    if (isSavingEditDetails) return;
+    setEditingDetailsDish(null);
+    setEditDetailsError('');
+  };
+
+  const handleSubmitEditDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingDetailsDish || isSavingEditDetails) return;
+
+    const trimmedName = editDetailsName.trim();
+    if (trimmedName.length < 2 || trimmedName.length > 120) {
+      setEditDetailsError('Dish name must be between 2 and 120 characters.');
+      return;
+    }
+
+    const trimmedCategory = editDetailsCategory.trim();
+    if (!validCategorySlugSet.has(trimmedCategory)) {
+      setEditDetailsError('Invalid category slug.');
+      return;
+    }
+
+    const targetDish = editingDetailsDish;
+    const itemKey = getMenuCrudItemKey(targetDish);
+    setEditDetailsError('');
+    setIsSavingEditDetails(true);
+    try {
+      const res = await adminEditMenuItemDetails(
+        {
+          itemId: itemKey,
+          name: trimmedName,
+          category: trimmedCategory,
+          isVeg: editDetailsIsVeg,
+        },
+        currentPin
+      );
+
+      if (!res.success) {
+        setEditDetailsError(res.error || 'Failed to update menu item details.');
+        return;
+      }
+
+      setMenuItems((prev) =>
+        prev.map((item) =>
+          item.id === targetDish.id
+            ? {
+                ...item,
+                name: trimmedName,
+                category: trimmedCategory,
+                is_veg: editDetailsIsVeg,
+              }
+            : item
+        )
+      );
+      setEditingDetailsDish(null);
+      showToast(`Updated "${trimmedName}" details`);
+    } finally {
+      setIsSavingEditDetails(false);
+    }
+  };
+
+  // Soft-Delete & Restore handlers
+  const handleOpenDeleteConfirm = (dish: DbMenuItem) => {
+    if (dish.is_deleted) return;
+    setDeletingDish(dish);
+    setDeleteError('');
+  };
+
+  const handleCloseDeleteConfirm = () => {
+    if (isDeletingDish) return;
+    setDeletingDish(null);
+    setDeleteError('');
+  };
+
+  const handleConfirmDeleteDish = async () => {
+    if (!deletingDish || isDeletingDish) return;
+    const targetDish = deletingDish;
+    const itemKey = getMenuCrudItemKey(targetDish);
+
+    setDeleteError('');
+    setIsDeletingDish(true);
+    try {
+      const res = await adminSetMenuItemDeleted(itemKey, true, currentPin);
+      if (!res.success) {
+        setDeleteError(res.error || 'Failed to delete menu item.');
+        return;
+      }
+
+      setDeletingDish(null);
+      setMenuItems((prev) => prev.filter((item) => item.id !== targetDish.id));
+      await loadDeletedMenu();
+      showToast(`${targetDish.name} deleted — restore anytime from the Deleted tab`);
+    } finally {
+      setIsDeletingDish(false);
+    }
+  };
+
+  const handleRestoreDish = async (dish: DbMenuItem) => {
+    const itemKey = getMenuCrudItemKey(dish);
+    if (restoringItemKeys.has(itemKey)) return;
+
+    setRestoringItemKeys((prev) => {
+      const next = new Set(prev);
+      next.add(itemKey);
+      return next;
+    });
+
+    try {
+      const res = await adminSetMenuItemDeleted(itemKey, false, currentPin);
+      if (!res.success) {
+        showToast(res.error || `Failed to restore "${dish.name}".`, true);
+        return;
+      }
+
+      setDeletedMenuItems((prev) => prev.filter((item) => item.id !== dish.id));
+      await loadActiveMenu();
+      showToast(`${dish.name} restored — now live on the menu again`);
+    } finally {
+      setRestoringItemKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(itemKey);
+        return next;
+      });
+    }
   };
 
   // Save Store Offer changes
@@ -1384,8 +1686,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
 
       {/* Floating Status Toast */}
       {menuUpdateToast && (
-        <div className="fixed top-20 right-4 z-50 bg-[#2E4823] text-white px-4 py-2.5 rounded-2xl shadow-xl border border-white/20 text-xs font-semibold flex items-center gap-2 animate-bounce">
-          <CheckCircle2 className="w-4 h-4 text-amber-300 shrink-0" />
+        <div
+          className={`fixed top-20 right-4 z-50 px-4 py-2.5 rounded-2xl shadow-xl border text-xs font-semibold flex items-center gap-2 ${
+            menuToastIsError
+              ? 'bg-[#D3452B] text-white border-red-300/40'
+              : 'bg-[#2E4823] text-white border-white/20'
+          }`}
+        >
+          {menuToastIsError ? (
+            <AlertTriangle className="w-4 h-4 text-amber-200 shrink-0" />
+          ) : (
+            <CheckCircle2 className="w-4 h-4 text-amber-300 shrink-0" />
+          )}
           <span>{menuUpdateToast}</span>
         </div>
       )}
@@ -1408,17 +1720,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
                 </p>
               </div>
 
-              {/* Morning Reset Button */}
-              <button
-                type="button"
-                onClick={handleMorningReset}
-                disabled={isResettingMorning}
-                className="w-full md:w-auto py-2.5 px-5 rounded-2xl bg-[#2E4823] hover:bg-[#223719] disabled:bg-gray-400 text-white font-bold text-xs sm:text-sm shadow-md flex items-center justify-center gap-2 transition-transform transform active:scale-95"
-              >
-                <RotateCcw className={`w-4 h-4 ${isResettingMorning ? 'animate-spin' : ''}`} />
-                <span>Morning Reset: Mark All Available</span>
-              </button>
+              {/* Menu CRUD & Morning Reset Actions */}
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 w-full md:w-auto">
+                <button
+                  type="button"
+                  onClick={handleOpenAddModal}
+                  className="py-2.5 px-5 rounded-2xl bg-[#D3452B] hover:bg-[#B3351E] text-white font-bold text-xs sm:text-sm shadow-md flex items-center justify-center gap-2 transition-transform transform active:scale-95 cursor-pointer"
+                >
+                  <Plus className="w-4 h-4" />
+                  <span>+ Add Item</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleMorningReset}
+                  disabled={isResettingMorning}
+                  className="py-2.5 px-5 rounded-2xl bg-[#2E4823] hover:bg-[#223719] disabled:bg-gray-400 text-white font-bold text-xs sm:text-sm shadow-md flex items-center justify-center gap-2 transition-transform transform active:scale-95"
+                >
+                  <RotateCcw className={`w-4 h-4 ${isResettingMorning ? 'animate-spin' : ''}`} />
+                  <span>Morning Reset: Mark All Available</span>
+                </button>
+              </div>
             </div>
+
+            {/* Active Menu vs Deleted Sub-Tabs */}
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="inline-flex items-center gap-1.5 bg-[#F7F3EB] p-1.5 rounded-2xl border border-[#2E4823]/10">
+                <button
+                  type="button"
+                  onClick={() => setMenuSubTab('active')}
+                  className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    menuSubTab === 'active'
+                      ? 'bg-[#2E4823] text-white shadow-xs'
+                      : 'text-gray-700 hover:text-[#2E4823]'
+                  }`}
+                >
+                  <span>Active Menu</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                      menuSubTab === 'active'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-[#2E4823]/10 text-[#2E4823]'
+                    }`}
+                  >
+                    {totalCount}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuSubTab('deleted');
+                    loadDeletedMenu();
+                  }}
+                  className={`px-4 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                    menuSubTab === 'deleted'
+                      ? 'bg-[#D3452B] text-white shadow-xs'
+                      : 'text-gray-700 hover:text-[#D3452B]'
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Deleted</span>
+                  <span
+                    className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono ${
+                      menuSubTab === 'deleted'
+                        ? 'bg-white/20 text-white'
+                        : 'bg-red-100 text-[#D3452B]'
+                    }`}
+                  >
+                    {deletedMenuItems.length}
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {menuSubTab === 'active' ? (
+              <>
 
             {/* Quick Stat Badges */}
             <div className="grid grid-cols-3 gap-3 sm:gap-4">
@@ -1535,6 +1911,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
                       </th>
                       <th className="py-3.5 px-4 text-center">
                         Stock Status
+                      </th>
+                      <th className="py-3.5 px-4 text-right">
+                        Actions
                       </th>
                     </tr>
                   </thead>
@@ -1705,12 +2084,144 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
                             )}
                           </button>
                         </td>
+
+                        {/* Actions: Edit Details / Soft-Delete */}
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleOpenEditDetailsModal(dish)}
+                              className="px-2.5 py-1.5 rounded-lg bg-[#F7F3EB] hover:bg-amber-100 text-[#2E4823] border border-[#2E4823]/20 text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Edit name, category, or Veg/Non-Veg"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Edit</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenDeleteConfirm(dish)}
+                              className="px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-[#D3452B] border border-red-200 text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer"
+                              title="Delete item from live menu"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>Delete</span>
+                            </button>
+                          </div>
+                        </td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
             </div>
+              </>
+            ) : (
+              /* Deleted Items Sub-Tab */
+              <div className="bg-white rounded-3xl border border-gray-200 shadow-2xs overflow-hidden w-full max-w-full">
+                <div className="px-4 sm:px-6 py-4 bg-[#F7F3EB] border-b border-[#2E4823]/10 flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="font-['Playfair_Display'] text-base sm:text-lg font-bold text-[#1C1C1C]">
+                      Deleted Menu Items
+                    </h3>
+                    <p className="text-xs text-gray-600">
+                      Hidden from customer menu &amp; ordering. Restore any item with one click — original pricing stays intact.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={loadDeletedMenu}
+                    disabled={deletedMenuLoading}
+                    className="px-3 py-1.5 rounded-xl bg-white hover:bg-gray-50 border border-gray-200 text-xs font-bold text-[#2E4823] flex items-center gap-1.5 disabled:opacity-50 shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${deletedMenuLoading ? 'animate-spin' : ''}`} />
+                    <span>Refresh</span>
+                  </button>
+                </div>
+
+                {deletedMenuLoading && deletedMenuItems.length === 0 ? (
+                  <div className="py-12 text-center text-xs sm:text-sm text-gray-500">
+                    Loading deleted items...
+                  </div>
+                ) : deletedMenuItems.length === 0 ? (
+                  <div className="py-12 text-center text-sm font-medium text-gray-500">
+                    No deleted items.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto w-full max-w-full">
+                    <table className="w-full text-left border-collapse text-xs sm:text-sm min-w-full">
+                      <thead>
+                        <tr className="bg-[#FDFBF7] border-b border-gray-200 text-gray-600 font-bold uppercase text-[11px] tracking-wider">
+                          <th className="py-3 px-4 sm:px-6">Dish</th>
+                          <th className="py-3 px-3">Category</th>
+                          <th className="py-3 px-3">Price</th>
+                          <th className="py-3 px-3">Deleted At (IST)</th>
+                          <th className="py-3 px-4 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {deletedMenuItems.map((dish) => {
+                          const itemKey = getMenuCrudItemKey(dish);
+                          const isRestoring = restoringItemKeys.has(itemKey);
+                          const catLabel = categoryLabelMap.get(dish.category) || dish.category;
+
+                          return (
+                            <tr key={dish.id} className="hover:bg-[#FDFBF7] transition-colors">
+                              <td className="py-3.5 px-4 sm:px-6">
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className={`w-3 h-3 rounded-xs border flex items-center justify-center shrink-0 ${
+                                      dish.is_veg ? 'border-green-600' : 'border-[#D3452B]'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`w-1.5 h-1.5 rounded-full ${
+                                        dish.is_veg ? 'bg-green-600' : 'bg-[#D3452B]'
+                                      }`}
+                                    />
+                                  </span>
+                                  <div>
+                                    <span className="font-bold text-[#1C1C1C] block">
+                                      {dish.name}
+                                    </span>
+                                    {dish.item_id && (
+                                      <span className="text-[10px] font-mono text-gray-400">
+                                        {dish.item_id}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-3 whitespace-nowrap">
+                                <span className="text-[11px] bg-gray-100 text-gray-700 px-2 py-0.5 rounded-full font-medium">
+                                  {catLabel}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-3 whitespace-nowrap font-bold text-[#1C1C1C]">
+                                ₹{dish.price}
+                              </td>
+                              <td className="py-3.5 px-3 whitespace-nowrap text-xs text-gray-600">
+                                {formatIstDateTime(dish.deleted_at) || '—'}
+                              </td>
+                              <td className="py-3.5 px-4 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  disabled={isRestoring}
+                                  onClick={() => handleRestoreDish(dish)}
+                                  className="px-3 py-1.5 rounded-xl bg-[#2E4823] hover:bg-[#223719] disabled:bg-gray-300 disabled:text-gray-500 text-white text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                                >
+                                  <RotateCcw className={`w-3.5 h-3.5 ${isRestoring ? 'animate-spin' : ''}`} />
+                                  <span>{isRestoring ? 'Restoring...' : 'Restore'}</span>
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -2714,6 +3225,377 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToSite }) 
               )}
             </div>
           )}
+        </div>
+      )}
+
+      {/* Add Menu Item Modal */}
+      {isAddModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="add-item-modal-title"
+        >
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-[#2E4823]/15 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <h3
+                id="add-item-modal-title"
+                className="font-['Playfair_Display'] text-xl font-bold text-[#2E4823]"
+              >
+                Add New Menu Item
+              </h3>
+              <button
+                type="button"
+                onClick={handleCloseAddModal}
+                disabled={isAddingItem}
+                aria-label="Close modal"
+                className="p-1.5 rounded-xl text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form noValidate onSubmit={handleSubmitAddItem} className="space-y-3.5 text-sm">
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  Dish Name *
+                </label>
+                <input
+                  type="text"
+                  value={addName}
+                  onChange={(e) => setAddName(e.target.value)}
+                  maxLength={120}
+                  placeholder="e.g., Special Chicken Fry"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F7F3EB] border border-gray-200 text-sm focus:outline-none focus:border-[#2E4823]"
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  Category *
+                </label>
+                <select
+                  value={addCategory}
+                  onChange={(e) => setAddCategory(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F7F3EB] border border-gray-200 text-sm focus:outline-none focus:border-[#2E4823]"
+                >
+                  {menuCategoryOptions.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.label} ({cat.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  Dietary Type *
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddIsVeg(true)}
+                    className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      addIsVeg
+                        ? 'bg-green-50 border-green-600 text-green-800 ring-1 ring-green-600'
+                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    <span className="w-3 h-3 rounded-xs border border-green-600 flex items-center justify-center">
+                      <span className="w-1.5 h-1.5 rounded-full bg-green-600" />
+                    </span>
+                    <span>Veg</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAddIsVeg(false)}
+                    className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      !addIsVeg
+                        ? 'bg-red-50 border-[#D3452B] text-[#D3452B] ring-1 ring-[#D3452B]'
+                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    <span className="w-3 h-3 rounded-xs border border-[#D3452B] flex items-center justify-center">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#D3452B]" />
+                    </span>
+                    <span>Non-Veg</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    Direct Price (₹) *
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={99999}
+                    step="1"
+                    value={addPrice}
+                    onChange={(e) => setAddPrice(e.target.value)}
+                    placeholder="e.g., 280"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#F7F3EB] border border-gray-200 text-sm focus:outline-none focus:border-[#2E4823]"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-gray-700 mb-1">
+                    Aggregator Price (₹)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="1"
+                    value={addAggregatorPrice}
+                    onChange={(e) => setAddAggregatorPrice(e.target.value)}
+                    placeholder="Optional"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-[#F7F3EB] border border-gray-200 text-sm focus:outline-none focus:border-[#2E4823]"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between bg-[#F7F3EB] px-3.5 py-2.5 rounded-xl border border-gray-200">
+                <div>
+                  <span className="text-xs font-bold text-[#1C1C1C] block">
+                    Direct Delivery Eligible
+                  </span>
+                  <span className="text-[11px] text-gray-500">
+                    Allow customers to order directly online
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAddDirectEligible((prev) => !prev)}
+                  className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                    addDirectEligible
+                      ? 'bg-green-600 text-white'
+                      : 'bg-gray-300 text-gray-700'
+                  }`}
+                >
+                  {addDirectEligible ? 'ON' : 'OFF'}
+                </button>
+              </div>
+
+              {addError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{addError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={handleCloseAddModal}
+                  disabled={isAddingItem}
+                  className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isAddingItem}
+                  className="px-5 py-2 rounded-xl bg-[#2E4823] hover:bg-[#223719] disabled:bg-gray-400 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{isAddingItem ? 'Adding...' : 'Add Item'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Edit Item Details Modal (Name / Category / Veg only) */}
+      {editingDetailsDish && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-details-modal-title"
+        >
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-[#2E4823]/15 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div>
+                <h3
+                  id="edit-details-modal-title"
+                  className="font-['Playfair_Display'] text-xl font-bold text-[#2E4823]"
+                >
+                  Edit Item Details
+                </h3>
+                {editingDetailsDish.item_id && (
+                  <span className="text-[11px] font-mono text-gray-400">
+                    {editingDetailsDish.item_id}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseEditDetailsModal}
+                disabled={isSavingEditDetails}
+                aria-label="Close modal"
+                className="p-1.5 rounded-xl text-gray-400 hover:text-gray-700 hover:bg-gray-100"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form noValidate onSubmit={handleSubmitEditDetails} className="space-y-3.5 text-sm">
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  Dish Name *
+                </label>
+                <input
+                  type="text"
+                  value={editDetailsName}
+                  onChange={(e) => setEditDetailsName(e.target.value)}
+                  maxLength={120}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F7F3EB] border border-gray-200 text-sm focus:outline-none focus:border-[#2E4823]"
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  Category *
+                </label>
+                <select
+                  value={editDetailsCategory}
+                  onChange={(e) => setEditDetailsCategory(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#F7F3EB] border border-gray-200 text-sm focus:outline-none focus:border-[#2E4823]"
+                >
+                  {!validCategorySlugSet.has(editDetailsCategory) && (
+                    <option value={editDetailsCategory}>{editDetailsCategory}</option>
+                  )}
+                  {menuCategoryOptions.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.label} ({cat.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-700 mb-1">
+                  Dietary Type *
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditDetailsIsVeg(true)}
+                    className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      editDetailsIsVeg
+                        ? 'bg-green-50 border-green-600 text-green-800 ring-1 ring-green-600'
+                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    <span className="w-3 h-3 rounded-xs border border-green-600 flex items-center justify-center">
+                      <span className="w-1.5 h-1.5 rounded-full bg-green-600" />
+                    </span>
+                    <span>Veg</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditDetailsIsVeg(false)}
+                    className={`py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-center gap-2 transition-all cursor-pointer ${
+                      !editDetailsIsVeg
+                        ? 'bg-red-50 border-[#D3452B] text-[#D3452B] ring-1 ring-[#D3452B]'
+                        : 'bg-white border-gray-200 text-gray-600 hover:bg-gray-50'
+                    }`}
+                  >
+                    <span className="w-3 h-3 rounded-xs border border-[#D3452B] flex items-center justify-center">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#D3452B]" />
+                    </span>
+                    <span>Non-Veg</span>
+                  </button>
+                </div>
+              </div>
+
+              {editDetailsError && (
+                <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{editDetailsError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={handleCloseEditDetailsModal}
+                  disabled={isSavingEditDetails}
+                  className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingEditDetails}
+                  className="px-5 py-2 rounded-xl bg-[#2E4823] hover:bg-[#223719] disabled:bg-gray-400 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{isSavingEditDetails ? 'Saving...' : 'Save Changes'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Soft-Delete Confirmation Dialog */}
+      {deletingDish && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-item-modal-title"
+        >
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-red-200 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-red-100 text-[#D3452B] flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3
+                  id="delete-item-modal-title"
+                  className="font-['Playfair_Display'] text-lg font-bold text-[#1C1C1C]"
+                >
+                  Delete {deletingDish.name}?
+                </h3>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  It will be hidden from the live menu and from customer ordering, but can be restored later from the Deleted tab.
+                </p>
+              </div>
+            </div>
+
+            {deleteError && (
+              <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs font-semibold text-red-700 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>{deleteError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={handleCloseDeleteConfirm}
+                disabled={isDeletingDish}
+                className="px-4 py-2 rounded-xl bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-bold disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteDish}
+                disabled={isDeletingDish}
+                className="px-5 py-2 rounded-xl bg-[#D3452B] hover:bg-[#B3351E] disabled:bg-gray-400 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isDeletingDish ? 'Deleting...' : 'Confirm Delete'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

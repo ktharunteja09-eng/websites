@@ -669,6 +669,277 @@ export async function morningResetAllMenuItems(adminPin?: string): Promise<boole
   }
 }
 
+export const VALID_MENU_CATEGORY_SLUGS = [
+  'veg-soups',
+  'non-veg-soups',
+  'vaibhav-special-starters',
+  'nattu-specials',
+  'chicken-starters',
+  'mutton-starters',
+  'fish-starters',
+  'prawns-starters',
+  'egg-starters',
+  'veg-starters',
+  'tandoori-fusion',
+  'shawarmas',
+  'biriyanis',
+  'veg-biryani',
+  'arabic-mandi',
+  'non-veg-fried-rice',
+  'veg-fried-rice',
+  'non-veg-noodles',
+  'veg-noodles',
+  'veg-pulavs',
+  'indian-breads',
+  'veg-curries',
+  'chicken-curries',
+  'mutton-curry',
+  'milkshakes',
+  'beverages',
+  'mocktails',
+  'desserts',
+  'ice-creams',
+  'bucket-biryani',
+] as const;
+
+export interface AdminAddMenuItemResult {
+  success: boolean;
+  id?: number;
+  item_id?: string;
+  sku?: string;
+  name?: string;
+  category?: string;
+  price?: number;
+  error?: string;
+}
+
+export interface AdminEditMenuItemDetailsResult {
+  success: boolean;
+  item_id?: string;
+  name?: string;
+  category?: string;
+  is_veg?: boolean;
+  error?: string;
+}
+
+export interface AdminSetMenuItemDeletedResult {
+  success: boolean;
+  item_id?: string;
+  is_deleted?: boolean;
+  deleted_at?: string | null;
+  error?: string;
+}
+
+/**
+ * Add a new menu item + base price SKU via PIN-protected SECURITY DEFINER RPC
+ */
+export async function adminAddMenuItem(
+  params: {
+    name: string;
+    category: string;
+    price: number;
+    isVeg: boolean;
+    aggregatorPrice: number | null;
+    directOrderEligible: boolean;
+  },
+  adminPin?: string
+): Promise<AdminAddMenuItemResult> {
+  if (!supabase) {
+    const today = getTodayDateString();
+    const list = getLocalFallbackMenuItems();
+    const nextNum =
+      list.reduce((max, item) => {
+        const match = String(item.item_id || item.id).match(/(\d+)$/);
+        return Math.max(max, match ? Number(match[1]) : item.id);
+      }, 0) + 1;
+    const itemId = `dish-${nextNum}`;
+    const newItem: DbMenuItem = {
+      id: nextNum,
+      item_id: itemId,
+      name: params.name.trim(),
+      category: params.category.trim(),
+      price: Math.round(params.price),
+      aggregator_price:
+        params.aggregatorPrice !== null ? Math.round(params.aggregatorPrice) : null,
+      is_veg: params.isVeg,
+      direct_order_eligible: params.directOrderEligible,
+      is_completed: false,
+      available: true,
+      is_deleted: false,
+      last_reset_date: today,
+    };
+    if (localMenuItemsCache) {
+      localMenuItemsCache = [...localMenuItemsCache, ...enrichMenuItems([newItem])];
+    }
+    return {
+      success: true,
+      id: nextNum,
+      item_id: itemId,
+      sku: itemId,
+      name: newItem.name,
+      category: newItem.category,
+      price: newItem.price,
+    };
+  }
+
+  const pin = getStoredAdminPin(adminPin);
+  try {
+    const { data, error } = await supabase.rpc('admin_add_menu_item', {
+      input_pin: pin,
+      p_name: params.name.trim(),
+      p_category: params.category.trim(),
+      p_price: params.price,
+      p_is_veg: params.isVeg,
+      p_aggregator_price: params.aggregatorPrice,
+      p_direct_order_eligible: params.directOrderEligible,
+    });
+
+    if (error) {
+      return {
+        success: false,
+        error: error.message || 'Failed to add menu item.',
+      };
+    }
+
+    const res = (data || {}) as AdminAddMenuItemResult;
+    if (!res.success) {
+      return {
+        success: false,
+        error: res.error || 'Failed to add menu item.',
+      };
+    }
+    return res;
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Network error adding menu item.',
+    };
+  }
+}
+
+/**
+ * Edit menu item core details (name, category, is_veg) via PIN-protected SECURITY DEFINER RPC
+ */
+export async function adminEditMenuItemDetails(
+  params: {
+    itemId: string;
+    name: string;
+    category: string;
+    isVeg: boolean;
+  },
+  adminPin?: string
+): Promise<AdminEditMenuItemDetailsResult> {
+  if (!supabase) {
+    if (localMenuItemsCache) {
+      localMenuItemsCache = localMenuItemsCache.map((item) =>
+        item.item_id === params.itemId || String(item.id) === params.itemId
+          ? {
+              ...item,
+              name: params.name.trim(),
+              category: params.category.trim(),
+              is_veg: params.isVeg,
+            }
+          : item
+      );
+    }
+    return {
+      success: true,
+      item_id: params.itemId,
+      name: params.name.trim(),
+      category: params.category.trim(),
+      is_veg: params.isVeg,
+    };
+  }
+
+  const pin = getStoredAdminPin(adminPin);
+  try {
+    const { data, error } = await supabase.rpc('admin_edit_menu_item_details', {
+      input_pin: pin,
+      p_item_id: params.itemId,
+      p_name: params.name.trim(),
+      p_category: params.category.trim(),
+      p_is_veg: params.isVeg,
+    });
+
+    if (error) {
+      return {
+        success: false,
+        error: error.message || 'Failed to update menu item details.',
+      };
+    }
+
+    const res = (data || {}) as AdminEditMenuItemDetailsResult;
+    if (!res.success) {
+      return {
+        success: false,
+        error: res.error || 'Failed to update menu item details.',
+      };
+    }
+    return res;
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Network error updating menu item.',
+    };
+  }
+}
+
+/**
+ * Soft-delete or restore a menu item via PIN-protected SECURITY DEFINER RPC
+ */
+export async function adminSetMenuItemDeleted(
+  itemId: string,
+  deleted: boolean,
+  adminPin?: string
+): Promise<AdminSetMenuItemDeletedResult> {
+  if (!supabase) {
+    const deletedAt = deleted ? new Date().toISOString() : null;
+    if (localMenuItemsCache) {
+      localMenuItemsCache = localMenuItemsCache.map((item) =>
+        item.item_id === itemId || String(item.id) === itemId
+          ? { ...item, is_deleted: deleted, deleted_at: deletedAt }
+          : item
+      );
+    }
+    return {
+      success: true,
+      item_id: itemId,
+      is_deleted: deleted,
+      deleted_at: deletedAt,
+    };
+  }
+
+  const pin = getStoredAdminPin(adminPin);
+  try {
+    const { data, error } = await supabase.rpc('admin_set_menu_item_deleted', {
+      input_pin: pin,
+      p_item_id: itemId,
+      p_deleted: deleted,
+    });
+
+    if (error) {
+      return {
+        success: false,
+        error: error.message || 'Failed to update item deletion state.',
+      };
+    }
+
+    const res = (data || {}) as AdminSetMenuItemDeletedResult;
+    if (!res.success) {
+      return {
+        success: false,
+        error: res.error || 'Failed to update item deletion state.',
+      };
+    }
+    return res;
+  } catch (err: unknown) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : 'Network error updating item.',
+    };
+  }
+}
+
 /**
  * 3. STORE OFFERS
  * Fetch row id = 1 from `store_offers`.
