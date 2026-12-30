@@ -44,8 +44,8 @@ function routeDistancePlugin(env: Record<string, string>): Plugin {
           const userLng = Number(rawLng.toFixed(4));
           const mapsLink = `https://maps.google.com/?q=${userLat},${userLng}`;
 
-          const storeLat = 13.6368;
-          const storeLng = 79.5039;
+          const storeLat = 13.6425;
+          const storeLng = 79.5132;
           const toRad = (deg: number) => (deg * Math.PI) / 180;
           const R = 6371;
           const dLat = toRad(userLat - storeLat);
@@ -55,6 +55,22 @@ function routeDistancePlugin(env: Record<string, string>): Plugin {
             Math.cos(toRad(storeLat)) * Math.cos(toRad(userLat)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
           const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
           const straightLineDist = Number((R * c).toFixed(2));
+
+          if (straightLineDist <= 0.15) {
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.setHeader('Cache-Control', 'no-store');
+            res.end(
+              JSON.stringify({
+                eligible: true,
+                distanceKm: 0.1,
+                roadKm: 0.1,
+                mapsLink,
+                source: 'nearby',
+              })
+            );
+            return;
+          }
 
           const fallbackResponse = (distKm: number) => {
             const eligible = distKm > 0 && distKm <= 3.8;

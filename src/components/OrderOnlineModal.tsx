@@ -1,17 +1,17 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  MapPin, 
-  Navigation, 
-  CheckCircle2, 
-  XCircle, 
-  AlertTriangle, 
-  ArrowRight, 
-  Utensils, 
-  ShoppingBag, 
-  ExternalLink, 
-  Phone, 
-  Sparkles, 
-  RefreshCw, 
+import {
+  MapPin,
+  Navigation,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  ArrowRight,
+  Utensils,
+  ShoppingBag,
+  ExternalLink,
+  Phone,
+  Sparkles,
+  RefreshCw,
   X,
   Clock,
   ShieldCheck,
@@ -19,12 +19,12 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { RESTAURANT_INFO } from '../data/restaurantData';
-import { 
-  verifyDeliveryDistance, 
-  DeliveryVerificationResult, 
-  RESTAURANT_COORDS, 
-  SWIGGY_URL, 
-  ZOMATO_URL 
+import {
+  verifyDeliveryDistance,
+  DeliveryVerificationResult,
+  RESTAURANT_COORDS,
+  SWIGGY_URL,
+  ZOMATO_URL
 } from '../utils/supabaseClient';
 import { useScrollLock } from '../utils/scrollLock';
 
@@ -36,16 +36,16 @@ interface OrderOnlineModalProps {
 
 // Popular Renigunta & Tirupati landmarks for 1-click verification
 const POPULAR_LANDMARKS = [
-  { name: 'Ramana Vilas Circle', lat: 13.6368, lng: 79.5039, tag: '0.1 km' },
-  { name: 'Renigunta Railway Station', lat: 13.6455, lng: 79.5152, tag: '1.4 km' },
-  { name: 'Gajulamandyam Industrial', lat: 13.6150, lng: 79.5190, tag: '3.2 km' },
-  { name: 'Karakambadi Road', lat: 13.6420, lng: 79.4750, tag: '4.2 km' },
-  { name: 'Tirupati Central Bus Stand', lat: 13.6288, lng: 79.4192, tag: '9.2 km (Apps)' },
-  { name: 'Alipiri / Tirumala Foot', lat: 13.6550, lng: 79.3900, tag: '13.5 km (Apps)' },
+  { name: 'Ramana Vilas Circle', lat: 13.6425, lng: 79.5132, tag: '0.1 km' },
+  { name: 'Renigunta Railway Station', lat: 13.6455, lng: 79.5152, tag: '0.4 km' },
+  { name: 'Gajulamandyam Industrial', lat: 13.6150, lng: 79.5190, tag: '3.1 km' },
+  { name: 'Karakambadi Road', lat: 13.6420, lng: 79.4750, tag: '4.1 km' },
+  { name: 'Tirupati Central Bus Stand', lat: 13.6288, lng: 79.4192, tag: '10.3 km (Apps)' },
+  { name: 'Alipiri / Tirumala Foot', lat: 13.6550, lng: 79.3900, tag: '13.4 km (Apps)' },
 ];
 
-export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({ 
-  isOpen, 
+export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
+  isOpen,
   onClose,
   onNavigate,
 }) => {
@@ -54,7 +54,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
   // Mode: 'delivery' | 'takeaway'
   // Mode: 'delivery' | 'takeaway'
   const [orderMode, setOrderMode] = useState<'delivery' | 'takeaway'>('delivery');
-  
+
   // Delivery distance & eligibility state (CRITICAL: distanceKm MUST be null, eligible MUST be false)
   const [distanceKm, setDistanceKm] = useState<number | null>(null);
   const [eligible, setEligible] = useState<boolean | null>(false);
@@ -91,7 +91,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
         }
         return true;
       }
-    } catch {}
+    } catch { }
     return false;
   };
 
@@ -104,7 +104,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
           setOrderMode('takeaway');
         }
         checkAndRestoreGpsCache();
-      } catch {}
+      } catch { }
     }
   }, [isOpen]);
 
@@ -202,7 +202,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
               sessionStorage.setItem('delivery_gps_cache', JSON.stringify({ distanceKm: dist, eligible: isEligible }));
               sessionStorage.setItem('vaibhav_delivery_geo', JSON.stringify(result));
               sessionStorage.setItem('vaibhav_order_mode', isEligible ? 'delivery' : 'outside');
-            } catch {}
+            } catch { }
           } catch {
             triggerOutsideState({ code: 2, message: 'Could not verify distance' });
           } finally {
@@ -244,7 +244,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
         sessionStorage.setItem('delivery_gps_cache', JSON.stringify({ distanceKm: dist, eligible: isEligible }));
         sessionStorage.setItem('vaibhav_delivery_geo', JSON.stringify(result));
         sessionStorage.setItem('vaibhav_order_mode', isEligible ? 'delivery' : 'outside');
-      } catch {}
+      } catch { }
     } catch {
       setGeoError('Distance check failed. Please try another landmark.');
     } finally {
@@ -267,7 +267,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
       handleSelectLandmark({ name: manualAddress, lat: 13.6420, lng: 79.4750, tag: 'Karakambadi' });
     } else {
       // Default to Renigunta town center
-      handleSelectLandmark({ name: manualAddress, lat: 13.6368, lng: 79.5039, tag: 'Renigunta' });
+      handleSelectLandmark({ name: manualAddress, lat: 13.6425, lng: 79.5132, tag: 'Renigunta' });
     }
   };
 
@@ -282,7 +282,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
     try {
       sessionStorage.setItem('vaibhav_order_mode', orderMode);
       window.dispatchEvent(new CustomEvent('vaibhav-order-mode-changed', { detail: { mode: orderMode } }));
-    } catch {}
+    } catch { }
     onClose();
     if (onNavigate) {
       onNavigate('/menu/');
@@ -295,7 +295,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
 
   return (
     <AnimatePresence>
-      <div 
+      <div
         className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
         role="dialog"
         aria-modal="true"
@@ -357,11 +357,10 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
                     setVerificationResult(null);
                   }
                 }}
-                className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
-                  orderMode === 'delivery'
+                className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all ${orderMode === 'delivery'
                     ? 'bg-[#D3452B] text-white shadow-md'
                     : 'text-white/80 hover:text-white'
-                }`}
+                  }`}
               >
                 <Navigation className="w-3.5 h-3.5" />
                 <span>Home Delivery (5km)</span>
@@ -372,11 +371,10 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
                 onClick={() => {
                   setOrderMode('takeaway');
                 }}
-                className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all ${
-                  orderMode === 'takeaway'
+                className={`py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-all ${orderMode === 'takeaway'
                     ? 'bg-[#2E4823] text-white shadow-md border border-amber-400/30'
                     : 'text-white/80 hover:text-white'
-                }`}
+                  }`}
               >
                 <ShoppingBag className="w-3.5 h-3.5" />
                 <span>Self-Pickup / Takeaway</span>
@@ -432,7 +430,7 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
             {/* ==================================================== */}
             {orderMode === 'delivery' && (
               <div className="space-y-4">
-                
+
                 {/* 1. If not yet checked or verifying */}
                 {!verificationResult && !isVerifying && (
                   <div className="space-y-4">
@@ -528,75 +526,75 @@ export const OrderOnlineModal: React.FC<OrderOnlineModalProps> = ({
                   distanceKm !== null &&
                   distanceKm > 0 &&
                   distanceKm <= 5.0 && (
-                  <div className="space-y-4">
-                    <div className="bg-emerald-50 rounded-2xl p-4 sm:p-5 border border-emerald-200 text-left">
-                      <div className="flex items-start gap-3">
-                        <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm mt-0.5">
-                          <CheckCircle2 className="w-6 h-6" />
-                        </div>
-                        <div>
-                          <div className="flex items-center gap-2">
-                            <span className="text-[10px] font-extrabold uppercase tracking-widest text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded">
-                              Delivery Confirmed
-                            </span>
-                            <span className="text-xs font-mono font-bold text-emerald-700">
-                              ~{distanceKm} km road distance
-                            </span>
+                    <div className="space-y-4">
+                      <div className="bg-emerald-50 rounded-2xl p-4 sm:p-5 border border-emerald-200 text-left">
+                        <div className="flex items-start gap-3">
+                          <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm mt-0.5">
+                            <CheckCircle2 className="w-6 h-6" />
                           </div>
-                          <h3 className="font-['Playfair_Display'] text-base sm:text-lg font-bold text-emerald-950 mt-1">
-                            Great News! You are within our Free Delivery Zone!
-                          </h3>
-                          <p className="text-xs text-emerald-900 mt-1 leading-relaxed">
-                            {locationName ? <strong>{locationName}</strong> : 'Your location'} is eligible for direct doorstep delivery with zero aggregator markup.
-                          </p>
+                          <div>
+                            <div className="flex items-center gap-2">
+                              <span className="text-[10px] font-extrabold uppercase tracking-widest text-emerald-800 bg-emerald-100 px-2 py-0.5 rounded">
+                                Delivery Confirmed
+                              </span>
+                              <span className="text-xs font-mono font-bold text-emerald-700">
+                                ~{distanceKm} km road distance
+                              </span>
+                            </div>
+                            <h3 className="font-['Playfair_Display'] text-base sm:text-lg font-bold text-emerald-950 mt-1">
+                              Great News! You are within our Free Delivery Zone!
+                            </h3>
+                            <p className="text-xs text-emerald-900 mt-1 leading-relaxed">
+                              {locationName ? <strong>{locationName}</strong> : 'Your location'} is eligible for direct doorstep delivery with zero aggregator markup.
+                            </p>
 
-                          <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] text-emerald-800 font-semibold">
-                            <div className="flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>Free Delivery within 5 km</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>₹0 Platform Fees</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>₹5 Flat Packaging</span>
-                            </div>
-                            <div className="flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                              <span>Hot &amp; Fresh Kitchen Dispatch</span>
+                            <div className="mt-3 grid grid-cols-2 gap-2 text-[11px] text-emerald-800 font-semibold">
+                              <div className="flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>Free Delivery within 5 km</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>₹0 Platform Fees</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>₹5 Flat Packaging</span>
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                                <span>Hot &amp; Fresh Kitchen Dispatch</span>
+                              </div>
                             </div>
                           </div>
                         </div>
                       </div>
+
+                      {/* Proceed Button */}
+                      <button
+                        type="button"
+                        onClick={handleProceedToMenu}
+                        disabled={distanceKm === null || distanceKm <= 0 || distanceKm > 5.0 || !eligible}
+                        className="btn-shimmer w-full py-3.5 px-4 rounded-2xl bg-[#D3452B] hover:bg-[#BD3B22] disabled:bg-gray-400 disabled:cursor-not-allowed text-white font-bold text-sm sm:text-base shadow-lg transition-all flex items-center justify-center gap-2 transform active:scale-98"
+                      >
+                        <Utensils className="w-4 h-4" />
+                        <span>Proceed to Add Dishes to Cart →</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVerificationResult(null);
+                          setDistanceKm(null);
+                          setEligible(false);
+                          sessionStorage.removeItem('delivery_gps_cache');
+                        }}
+                        className="w-full py-2 text-xs text-gray-500 hover:text-gray-800 font-semibold text-center"
+                      >
+                        Check a different delivery location
+                      </button>
                     </div>
-
-                    {/* Proceed Button */}
-                    <button
-                      type="button"
-                      onClick={handleProceedToMenu}
-                      disabled={distanceKm === null || distanceKm <= 0 || distanceKm > 5.0 || !eligible}
-                      className="btn-shimmer w-full py-3.5 px-4 rounded-2xl bg-[#D3452B] hover:bg-[#BD3B22] disabled:bg-gray-400 disabled:cursor-not-allowed text-white font-bold text-sm sm:text-base shadow-lg transition-all flex items-center justify-center gap-2 transform active:scale-98"
-                    >
-                      <Utensils className="w-4 h-4" />
-                      <span>Proceed to Add Dishes to Cart →</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setVerificationResult(null);
-                        setDistanceKm(null);
-                        setEligible(false);
-                        sessionStorage.removeItem('delivery_gps_cache');
-                      }}
-                      className="w-full py-2 text-xs text-gray-500 hover:text-gray-800 font-semibold text-center"
-                    >
-                      Check a different delivery location
-                    </button>
-                  </div>
-                )}
+                  )}
 
                 {/* 4. CASE 2: NOT ELIGIBLE (> 5.0 km) OR LOCATION ERROR */}
                 {!isVerifying && verificationResult && !verificationResult.eligible && (

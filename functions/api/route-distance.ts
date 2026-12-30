@@ -14,8 +14,8 @@ interface EventContext {
 
 // Vaibhav Grand, Renigunta Coords
 const RESTAURANT_COORDS = {
-  lat: 13.6368,
-  lng: 79.5039,
+  lat: 13.6425,
+  lng: 79.5132,
 };
 
 // Haversine straight-line distance calculation (in km)
@@ -134,6 +134,26 @@ export async function onRequestGet(context: EventContext): Promise<Response> {
     userLat,
     userLng
   );
+
+  // Short-distance guard: return 0.1 km immediately when standing at/inside the restaurant
+  if (straightLineDist <= 0.15) {
+    return new Response(
+      JSON.stringify({
+        eligible: true,
+        distanceKm: 0.1,
+        roadKm: 0.1,
+        mapsLink,
+        source: 'nearby',
+      }),
+      {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-store',
+        },
+      }
+    );
+  }
 
   // If straight-line distance > 8 km, user is definitely beyond the 5 km road delivery radius
   // Return immediately without consuming ORS quota

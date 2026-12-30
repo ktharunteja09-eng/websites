@@ -57,8 +57,8 @@ export function getRestaurantSchema() {
     ],
     geo: {
       '@type': 'GeoCoordinates',
-      latitude: 13.6368,
-      longitude: 79.5039
+      latitude: 13.6425,
+      longitude: 79.5132
     },
     hasMap: RESTAURANT_INFO.googleMapsUrl,
     openingHoursSpecification: [

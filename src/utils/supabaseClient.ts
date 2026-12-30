@@ -12,8 +12,8 @@ const supabaseUrl = rawUrl.replace(/[\.\/]+$/, '');
 const supabaseAnonKey = (import.meta.env.VITE_SUPABASE_ANON_KEY || '').trim();
 
 export const RESTAURANT_COORDS = {
-  lat: Number(import.meta.env.VITE_RESTAURANT_LAT) || 13.6368,
-  lng: Number(import.meta.env.VITE_RESTAURANT_LNG) || 79.5039,
+  lat: Number(import.meta.env.VITE_RESTAURANT_LAT) || 13.6425,
+  lng: Number(import.meta.env.VITE_RESTAURANT_LNG) || 79.5132,
 };
 
 export const DELIVERY_RADIUS_KM = 3.8; // Straight-line threshold corresponding to 5 km driving radius
@@ -88,7 +88,7 @@ export interface DeliveryVerificationResult {
   distanceKm: number | null;
   roadKm: number | null;
   mapsLink: string;
-  source: 'ors' | 'osrm' | 'haversine' | 'cache' | 'takeaway';
+  source: 'ors' | 'osrm' | 'haversine' | 'cache' | 'takeaway' | 'nearby';
 }
 
 /**
@@ -108,7 +108,7 @@ export async function verifyDeliveryDistance(
   const mapsLink = `https://maps.google.com/?q=${userLat},${userLng}`;
 
   // 1. Check sessionStorage cache first
-  const cacheKey = `vaibhav_geo_${userLat.toFixed(4)}_${userLng.toFixed(4)}`;
+  const cacheKey = `vaibhav_geo_v2_${userLat.toFixed(4)}_${userLng.toFixed(4)}`;
   if (isBrowser && typeof sessionStorage !== 'undefined') {
     try {
       const cached = sessionStorage.getItem(cacheKey);
@@ -149,6 +149,25 @@ export async function verifyDeliveryDistance(
       Math.sin(dLon / 2) * Math.sin(dLon / 2) * Math.cos(lat1) * Math.cos(lat2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     const fallbackDistanceKm = Number((R * c).toFixed(2));
+
+    if (fallbackDistanceKm <= 0.15) {
+      const nearbyResult: DeliveryVerificationResult = {
+        eligible: true,
+        distanceKm: 0.1,
+        roadKm: 0.1,
+        mapsLink,
+        source: 'nearby',
+      };
+      if (isBrowser && typeof sessionStorage !== 'undefined') {
+        try {
+          const cacheData = { eligible: true, distanceKm: 0.1, mapsLink };
+          sessionStorage.setItem(cacheKey, JSON.stringify(cacheData));
+          sessionStorage.setItem('vaibhav_delivery_geo', JSON.stringify(cacheData));
+          sessionStorage.setItem('delivery_gps_cache', JSON.stringify({ distanceKm: 0.1, eligible: true }));
+        } catch {}
+      }
+      return nearbyResult;
+    }
 
     const eligible = fallbackDistanceKm > 0 && fallbackDistanceKm <= 3.8;
     const result: DeliveryVerificationResult = {
